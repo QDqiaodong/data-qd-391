@@ -52,6 +52,18 @@ Erasure replaces only payload bytes. Events inside the range that are still in t
 
 Offers whose event time is at or below the producer's boundary are rejected with `{"error": "retention erased"}`; this judgement runs before serial deduplication, watermark and capacity checks, and a rejected offer consumes no serial. The producer's serial floor is retained even when its last successful numbered event was erased: retrying that serial at its original in-range time is itself answered `retention erased`; reusing the same serial with a time outside the boundary answers `offer serial conflict`, and a smaller serial at an outside time answers `stale offer serial`. Offers outside the boundary are accepted exactly as before.
 
+## Chunked telemetry attachments
+
+Passing `attachments=True` to a persistent `Holdback` (the CLI flag is `--attachments`) opts the directory into chunked attachment delivery. The durable marker keeps the mode on across reopens even when the switch is omitted — an attachment-marked directory never reopens as a plain one — and a directory that never enabled the mode keeps the original interface and behaviour. Attachment mode is single-instance only: it cannot be combined with retention erasure, a standby instance or live handoff, and the original directory, plain `offer` rules and replies are unchanged.
+
+A producer reserves an attachment with `{"op": "begin_attachment", "producer": p, "id": n, "time": t, "bytes": b}` where `id` is a per-producer increasing positive integer below 2⁶³ and `bytes` is an integer from 1 to 8 MiB. A new reservation obeys the usual producer, watermark and capacity limits, occupies one pending slot at its event time with its own arrival order, and reserves its declared length from an instance-wide 8 MiB quota, answering `{"error": "attachment quota exhausted"}` when none is left. Success replies `{"id": n}`; retrying the same identity and parameters while the reservation is retained returns the original reply, changing parameters or reusing a released id is an error, and rejections consume no id. Upload, commit and cancel all locate the reservation by `producer` and `id`.
+
+`put_attachment` carries a zero-based `index` and standard Base64 `data`; one chunk decodes to 256 KiB (the last one may be short) and only complete in-range chunks are accepted. Chunks may arrive out of order; a confirmed chunk is immutable, so a faithful retry returns `{"stored": index}` while different bytes answer `{"error": "attachment chunk conflict"}`. `commit_attachment` replies `{"committed": id}` once every chunk is confirmed and `{"error": "attachment incomplete"}` otherwise; chunks and commits stay legal after the watermark moves on, and committed attachments keep serving the idempotent retries without changing data. Every confirmed write is durable before its reply, so a hard exit followed by a reopen resumes the upload exactly where it was acknowledged. `cancel_attachment` abandons an uncommitted reservation with `{"canceled": id}`, releasing its slot and quota; afterwards the id accepts no more uploads and cannot be reused.
+
+`drain` holds back a whole same-time group containing an uncommitted attachment — and everything later — without evicting older replay events, closing the frontier just before the group. Once committed, the group publishes under the original watermark, queue-order and replay-capacity rules, and attachment events appear in `drain`, `replay` and `read_report` as `seq`, `time`, `producer`, `attachment` (the numeric id) and `bytes`.
+
+Auditors read `{"op": "read_attachment", "seq": s, "offset": o, "length": n}` with a non-negative byte offset and a length from 1 to 256 KiB, optionally naming an open `report_id`, and receive `{"data": "<Base64>"}` from the online window or that report; evicted, out-of-range or otherwise unreadable positions are errors. An attachment's data and quota are retained while the pending slot, the online replay position or an open report still references them, and are released with the reply of the operation that drops the last reference (`cancel_attachment`, a `drain` eviction or `close_report`). At every successful reply and before a reopened instance accepts clients, the logical lengths of all regular files in the state directory — journal, attachment data files and temp files included — stay within the original budget plus 8 MiB.
+
 Python 3.11 standard library. The original synthetic demo runs a loopback server, releases values `[E, W]` at time 10 after suspending the stalled producer, rejects a late value, and accepts time 12 over the original connection.
 
 ```sh
@@ -62,6 +74,8 @@ python3 -B holdback.py east west --capacity 4 --replay-capacity 4 \
     --state-dir ./state --port 7700
 python3 -B holdback.py east west --capacity 4 --replay-capacity 4 \
     --state-dir ./state --port 7700 --retention-erase
+python3 -B holdback.py east west --capacity 4 --replay-capacity 4 \
+    --state-dir ./state --port 7700 --attachments
 python3 -B holdback.py east west --capacity 4 --replay-capacity 4 \
     --state-dir ./standby-state --port 7701 --standby
 ```

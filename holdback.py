@@ -42,9 +42,30 @@ watermark or capacity checks.  Erase mode is single-instance only: standby
 instances and live handoff are refused.  The durable erase marker and
 boundaries survive restart and stay in effect even if the constructor switch
 is later omitted.
+
+Persistent directories may opt into chunked telemetry attachments with
+``attachments=True`` (the CLI flag is ``--attachments``); a durable marker
+keeps the mode on across reopens even when the switch is omitted, and a
+directory that never enabled it keeps the original operation surface.  A
+producer reserves an attachment with ``begin_attachment`` (one pending slot
+at its event time, declared length drawn from an instance-wide 8 MiB quota),
+uploads 256 KiB chunks out of order with ``put_attachment``, finalises with
+``commit_attachment`` and may abandon an uncommitted reservation with
+``cancel_attachment``.  A same-time group containing an uncommitted
+attachment is held back wholesale by ``drain`` -- nothing is published, no
+replay event is evicted for it and the frontier stops just before the
+group -- while a committed group publishes in the original order as
+``attachment``/``bytes`` metadata.  Auditors read byte ranges with
+``read_attachment`` from the online window or an open report; chunk bytes
+live in per-attachment data files inside the state directory and are
+released, together with the quota, when the last reference (pending slot,
+replay position or open report) disappears.  Attachment mode is
+single-instance only and cannot be combined with retention erasure, standby
+operation or live handoff.
 """
 
 import argparse
+import base64
 import heapq
 import itertools
 import json
@@ -65,12 +86,47 @@ _SYNC_CONNECT_TIMEOUT = 0.4
 _SYNC_IO_TIMEOUT = 0.5
 _SYNC_DEADLINE = 1.0
 
+# Attachments upload in 256 KiB chunks and the whole instance reserves at
+# most 8 MiB of declared attachment data at any time.  Chunk bytes live in
+# per-attachment data files named ``holdback.att-<arrival order>`` inside
+# the state directory, so the directory budget grows by exactly the quota.
+_ATTACHMENT_CHUNK = 256 * 1024
+_ATTACHMENT_QUOTA = 8 * 1024 * 1024
+_ATTACHMENT_FILE_PREFIX = 'holdback.att-'
+
 # Internal queue/replay payload marker for an event body that has been
 # erased by ``redact``.  It is never written to a journal as a user value:
 # persisted and presented events carry ``"redacted": true`` with no
 # ``value`` field instead.  The marker is a unique object so it can never
 # collide with a legal (string) event value.
 REDACTED = object()
+
+
+class _AttachmentRef:
+    """Queue placeholder for a reserved attachment slot.
+
+    The reservation metadata and confirmed chunks live in
+    ``Holdback.attachments`` keyed by ``(producer, id)``; the queue entry
+    only marks the pending slot so capacity, watermark grouping and
+    arrival tie-breaking treat the reservation exactly like a short event.
+    The arrival order is unique per queue entry, so heap comparisons never
+    reach this object.
+    """
+
+    __slots__ = ('id',)
+
+    def __init__(self, attachment_id):
+        self.id = attachment_id
+
+
+def _attachment_chunks(size):
+    """Number of 256 KiB chunks needed for ``size`` declared bytes."""
+    return (size + _ATTACHMENT_CHUNK - 1) // _ATTACHMENT_CHUNK
+
+
+def _attachment_chunk_length(size, index):
+    """Exact decoded length of chunk ``index`` (the last one may be short)."""
+    return min(_ATTACHMENT_CHUNK, size - index * _ATTACHMENT_CHUNK)
 
 
 def _event_dict(seq, time, producer, value):
@@ -87,7 +143,8 @@ def _event_dict(seq, time, producer, value):
 
 class Holdback:
     def __init__(self, producers, capacity=128, state_dir=None,
-                 replay_capacity=None, standby=False, retention_erase=False):
+                 replay_capacity=None, standby=False, retention_erase=False,
+                 attachments=False):
         if state_dir is not None or replay_capacity is not None:
             if state_dir is None or replay_capacity is None:
                 raise ValueError(
@@ -119,6 +176,17 @@ class Holdback:
         if retention_erase and standby:
             raise ValueError(
                 'retention erase mode is single-instance and cannot be '
+                'combined with --standby')
+        if attachments and not persistent:
+            raise ValueError(
+                'attachments require persistent mode '
+                '(state_dir and replay_capacity)')
+        if attachments and retention_erase:
+            raise ValueError(
+                'attachment mode cannot be combined with retention erase')
+        if attachments and standby:
+            raise ValueError(
+                'attachment mode is single-instance and cannot be '
                 'combined with --standby')
         self.producers = tuple(names)
         self.watermarks = dict.fromkeys(self.producers, -1)
@@ -156,6 +224,22 @@ class Holdback:
         # producer -> (serial, time, value, reply).  A scrubbed value is
         # the REDACTED marker; the serial floor itself is always retained.
         self.serials = {}
+        # Chunked telemetry attachments.  ``attachments_mode`` follows the
+        # constructor switch, but a once-enabled directory carries the mode
+        # in its journal/snapshot (exactly like the erase marker), so
+        # reopening without the switch keeps enforcing it.
+        self.attachments_mode = bool(attachments)
+        self._attachment_marker_durable = False
+        # (producer, id) -> reservation record: declared ``bytes``, arrival
+        # ``order``, ``committed`` flag, publish ``seq`` and confirmed
+        # chunks (index -> bytes, or None when not yet read back from the
+        # data file after a restart).
+        self.attachments = {}
+        # producer -> highest attachment id ever accepted; released ids
+        # stay consumed so they can never be reused.
+        self.attachment_last = {}
+        # Sum of the declared lengths of all retained reservations.
+        self._attachment_bytes = 0
         if not persistent:
             self.storage = None
             return
@@ -182,6 +266,21 @@ class Holdback:
                 # capability off.
                 self.storage.append({'kind': 'erase_mode', 'enabled': True})
                 self._erase_marker_durable = True
+            if self.standby and self.attachments_mode:
+                raise ValueError(
+                    'attachment mode does not support standby instances')
+            if self.retention_erase and self.attachments_mode:
+                raise ValueError(
+                    'attachment mode cannot be combined with retention '
+                    'erase')
+            if self.attachments_mode and not self._attachment_marker_durable:
+                # Durably mark the directory as attachment-enabled so
+                # omitting the switch on a later open cannot turn the
+                # capability off.
+                self.storage.append({'kind': 'attachment_mode',
+                                     'enabled': True})
+                self._attachment_marker_durable = True
+            self._reconcile_attachments()
         except BaseException:
             self.storage.close()
             raise
@@ -215,6 +314,9 @@ class Holdback:
                 if self.retention_erase:
                     raise ValueError(
                         'retention erase mode is single-instance only')
+                if self.attachments_mode:
+                    raise ValueError(
+                        'attachment mode is single-instance only')
                 return self.handoff(op, message)
             if self.promoted:
                 # The handoff completed: this instance now forwards its own
@@ -241,6 +343,16 @@ class Holdback:
                                           'close_report'):
                 self._require_active()
                 return self.report(op, message)
+            if self.persistent and op in (
+                    'begin_attachment', 'put_attachment',
+                    'commit_attachment', 'cancel_attachment',
+                    'read_attachment'):
+                if not self.attachments_mode:
+                    # Directories that never enabled the mode keep the
+                    # original operation surface.
+                    raise ValueError('unknown operation')
+                self._require_active()
+                return self.attachment(op, message)
             producer = message.get('producer')
             if not isinstance(producer, str) or producer not in self.watermarks:
                 raise ValueError('unknown producer')
@@ -339,6 +451,296 @@ class Holdback:
             self._after_commit()
         return reply
 
+    # ------------------------------------------------------------ attachments
+    def attachment(self, op, message):
+        if op == 'read_attachment':
+            return self.read_attachment(message)
+        producer = message.get('producer')
+        if not isinstance(producer, str) or producer not in self.watermarks:
+            raise ValueError('unknown producer')
+        if op == 'begin_attachment':
+            if producer in self.suspended:
+                raise ValueError('producer suspended')
+            return self.begin_attachment(producer, message)
+        # Upload, commit and cancel only locate an existing reservation by
+        # (producer, id); they stay legal while the producer is suspended
+        # or its watermark has moved past the reservation's event time.
+        if op == 'put_attachment':
+            return self.put_attachment(producer, message)
+        if op == 'commit_attachment':
+            return self.commit_attachment(producer, message)
+        if op == 'cancel_attachment':
+            return self.cancel_attachment(producer, message)
+        raise ValueError('unknown operation')
+
+    @staticmethod
+    def _attachment_id(message):
+        attachment_id = message.get('id')
+        if type(attachment_id) is not int or isinstance(attachment_id, bool) \
+                or not 1 <= attachment_id < 2**63:
+            raise ValueError('invalid attachment id')
+        return attachment_id
+
+    def begin_attachment(self, producer, message):
+        attachment_id = self._attachment_id(message)
+        time = self.time(message)
+        size = message.get('bytes')
+        if type(size) is not int or isinstance(size, bool) \
+                or not 1 <= size <= _ATTACHMENT_QUOTA:
+            raise ValueError('invalid attachment bytes')
+        existing = self.attachments.get((producer, attachment_id))
+        if existing is not None:
+            # While the reservation is retained, a faithful retry returns
+            # the original reply before any other check; changing the
+            # parameters of the same id is a conflict.
+            if existing['time'] == time and existing['bytes'] == size:
+                return {'id': attachment_id}
+            raise ValueError('attachment id conflict')
+        last = self.attachment_last.get(producer, 0)
+        if attachment_id < last:
+            raise ValueError('stale attachment id')
+        if attachment_id == last:
+            # The reservation was released; its id stays consumed.
+            raise ValueError('attachment id conflict')
+        # A new reservation obeys the original offer limits.
+        if time <= max(self.frontier, self.watermarks[producer]):
+            raise ValueError('event arrived after its watermark')
+        if len(self.queue) >= self.capacity:
+            raise ValueError('holdback queue full')
+        if self._attachment_bytes + size > _ATTACHMENT_QUOTA:
+            raise ValueError('attachment quota exhausted')
+        order = next(self.arrival)
+        attachment = {'producer': producer, 'id': attachment_id,
+                      'time': time, 'bytes': size, 'order': order,
+                      'committed': False, 'seq': None, 'chunks': {}}
+        self.attachments[(producer, attachment_id)] = attachment
+        self.attachment_last[producer] = attachment_id
+        self._attachment_bytes += size
+        heapq.heappush(self.queue,
+                       (time, order, producer, _AttachmentRef(attachment_id)))
+        self.storage.append({'kind': 'attach_begin', 'producer': producer,
+                             'id': attachment_id, 'time': time,
+                             'bytes': size, 'order': order})
+        self._after_commit()
+        return {'id': attachment_id}
+
+    def put_attachment(self, producer, message):
+        attachment_id = self._attachment_id(message)
+        attachment = self.attachments.get((producer, attachment_id))
+        if attachment is None:
+            raise ValueError('unknown attachment')
+        index = message.get('index')
+        if type(index) is not int or isinstance(index, bool) \
+                or not 0 <= index < _attachment_chunks(attachment['bytes']):
+            raise ValueError('attachment chunk out of range')
+        data = message.get('data')
+        if not isinstance(data, str):
+            raise ValueError('invalid attachment chunk')
+        try:
+            decoded = base64.b64decode(data, validate=True)
+        except ValueError:
+            raise ValueError('invalid attachment chunk')
+        if len(decoded) != _attachment_chunk_length(attachment['bytes'],
+                                                    index):
+            raise ValueError('invalid attachment chunk')
+        if index in attachment['chunks']:
+            # A confirmed chunk is immutable -- before and after commit:
+            # a faithful retry returns the receipt, different bytes are a
+            # conflict and never change the stored data.
+            if self._chunk_data(attachment, index) == decoded:
+                return {'stored': index}
+            raise ValueError('attachment chunk conflict')
+        # The chunk bytes are fsynced before the confirmation is journaled,
+        # so a hard exit keeps either the whole request or none of it.
+        self._write_chunk(attachment, index, decoded)
+        attachment['chunks'][index] = decoded
+        self.storage.append({'kind': 'attach_put', 'producer': producer,
+                             'id': attachment_id, 'index': index})
+        self._after_commit()
+        return {'stored': index}
+
+    def commit_attachment(self, producer, message):
+        attachment_id = self._attachment_id(message)
+        attachment = self.attachments.get((producer, attachment_id))
+        if attachment is None:
+            raise ValueError('unknown attachment')
+        if attachment['committed']:
+            return {'committed': attachment_id}
+        if len(attachment['chunks']) < _attachment_chunks(
+                attachment['bytes']):
+            raise ValueError('attachment incomplete')
+        attachment['committed'] = True
+        self.storage.append({'kind': 'attach_commit', 'producer': producer,
+                             'id': attachment_id})
+        self._after_commit()
+        return {'committed': attachment_id}
+
+    def cancel_attachment(self, producer, message):
+        attachment_id = self._attachment_id(message)
+        attachment = self.attachments.get((producer, attachment_id))
+        if attachment is None:
+            raise ValueError('unknown attachment')
+        if attachment['committed']:
+            raise ValueError('attachment already committed')
+        self.queue = [entry for entry in self.queue
+                      if entry[1] != attachment['order']]
+        heapq.heapify(self.queue)
+        self._detach_attachment(attachment)
+        self.storage.append({'kind': 'attach_cancel', 'producer': producer,
+                             'id': attachment_id})
+        self._after_commit()
+        self._remove_attachment_file(attachment['order'])
+        return {'canceled': attachment_id}
+
+    def read_attachment(self, message):
+        seq = message.get('seq')
+        if type(seq) is not int or isinstance(seq, bool) or seq < 1:
+            raise ValueError('invalid attachment seq')
+        offset = message.get('offset')
+        if type(offset) is not int or isinstance(offset, bool) or offset < 0:
+            raise ValueError('invalid attachment offset')
+        length = message.get('length')
+        if type(length) is not int or isinstance(length, bool) \
+                or not 1 <= length <= _ATTACHMENT_CHUNK:
+            raise ValueError('invalid attachment length')
+        report_id = message.get('report_id')
+        if report_id is None:
+            event = self.replay.get(seq)
+        else:
+            if type(report_id) is not int or isinstance(report_id, bool):
+                raise ValueError('invalid report id')
+            report = self.reports.get(report_id)
+            if report is None:
+                raise ValueError('unknown report id')
+            if report['closed']:
+                raise ValueError('report already closed')
+            event = report['events'].get(seq)
+        if event is None or 'attachment' not in event:
+            raise ValueError('attachment unavailable')
+        attachment = self.attachments.get(
+            (event['producer'], event['attachment']))
+        if attachment is None:
+            raise ValueError('attachment unavailable')
+        if offset > attachment['bytes'] \
+                or length > attachment['bytes'] - offset:
+            raise ValueError('attachment read out of range')
+        data = bytearray()
+        position = offset
+        remaining = length
+        while remaining:
+            index, within = divmod(position, _ATTACHMENT_CHUNK)
+            piece = self._chunk_data(attachment, index)
+            piece = piece[within:within + remaining]
+            data += piece
+            position += len(piece)
+            remaining -= len(piece)
+        return {'data': base64.b64encode(bytes(data)).decode('ascii')}
+
+    def _group_waits_on_attachment(self, group):
+        """Whether a same-time group contains an uncommitted attachment."""
+        for _time, _order, producer, value in group:
+            if isinstance(value, _AttachmentRef):
+                attachment = self.attachments.get((producer, value.id))
+                if attachment is not None and not attachment['committed']:
+                    return True
+        return False
+
+    def _published_event(self, seq, time, producer, value):
+        """Public/persisted shape of one published queue entry."""
+        if isinstance(value, _AttachmentRef):
+            attachment = self.attachments[(producer, value.id)]
+            return {'seq': seq, 'time': time, 'producer': producer,
+                    'attachment': attachment['id'],
+                    'bytes': attachment['bytes']}
+        return _event_dict(seq, time, producer, value)
+
+    def _attachment_referenced(self, attachment):
+        """Whether a pending slot, the replay window or an open report
+        still needs the reservation's data and quota."""
+        seq = attachment['seq']
+        if seq is None:
+            return True  # pending queue slot
+        if seq in self.replay:
+            return True
+        return any(not report['closed'] and seq in report['events']
+                   for report in self.reports.values())
+
+    def _detach_attachment(self, attachment):
+        """Forget a reservation and refund its quota; returns the data
+        file path for the caller to unlink after the journal commit."""
+        del self.attachments[(attachment['producer'], attachment['id'])]
+        self._attachment_bytes -= attachment['bytes']
+        return self._attachment_path(attachment['order'])
+
+    def _attachment_file_name(self, order):
+        return '%s%d' % (_ATTACHMENT_FILE_PREFIX, order)
+
+    def _attachment_path(self, order):
+        return os.path.join(self.storage.state_dir,
+                            self._attachment_file_name(order))
+
+    def _write_chunk(self, attachment, index, data):
+        path = self._attachment_path(attachment['order'])
+        created = not os.path.exists(path)
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
+        try:
+            os.pwrite(descriptor, data, index * _ATTACHMENT_CHUNK)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        if created:
+            self.storage.fsync_directory()
+
+    def _chunk_data(self, attachment, index):
+        """Confirmed chunk bytes, read back from the data file if needed."""
+        data = attachment['chunks'][index]
+        if data is None:
+            path = self._attachment_path(attachment['order'])
+            length = _attachment_chunk_length(attachment['bytes'], index)
+            try:
+                descriptor = os.open(path, os.O_RDONLY)
+                try:
+                    data = os.pread(descriptor, length,
+                                    index * _ATTACHMENT_CHUNK)
+                finally:
+                    os.close(descriptor)
+            except OSError as error:
+                raise ValueError('corrupt state directory') from error
+            if len(data) != length:
+                raise ValueError('corrupt state directory')
+            attachment['chunks'][index] = data
+        return data
+
+    def _remove_attachment_file(self, order):
+        self._remove_file(self._attachment_path(order))
+
+    @staticmethod
+    def _remove_file(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    def _reconcile_attachments(self):
+        """Release reservations no live reference still needs.
+
+        Runs before the reopened instance accepts clients: references are
+        the pending queue slot, the online replay window and open reports.
+        Data files of forgotten reservations (e.g. an unlink lost to a
+        hard exit) are removed so the directory is back within its budget.
+        """
+        for key, attachment in list(self.attachments.items()):
+            if not self._attachment_referenced(attachment):
+                del self.attachments[key]
+                self._remove_attachment_file(attachment['order'])
+        self._attachment_bytes = sum(
+            attachment['bytes'] for attachment in self.attachments.values())
+        keep = {self._attachment_file_name(attachment['order'])
+                for attachment in self.attachments.values()}
+        for name in os.listdir(self.storage.state_dir):
+            if name.startswith(_ATTACHMENT_FILE_PREFIX) and name not in keep:
+                self._remove_file(os.path.join(self.storage.state_dir, name))
+
     # -------------------------------------------------------------- redaction
     def redact(self, message):
         """Advance one producer's erase boundary and wipe matching bodies.
@@ -433,6 +835,7 @@ class Holdback:
         limit = self._active_limit()
         published = []
         blocked_time = None
+        trash = []
         index = 0
         while index < len(self.queue):
             group_time = self.queue[index][0]
@@ -444,14 +847,24 @@ class Holdback:
             if limit is None or group_time > limit:
                 blocked_time = group_time
                 break
+            if self._group_waits_on_attachment(group):
+                # An uncommitted attachment holds its whole same-time group
+                # (and every later event) back: nothing is published, no
+                # replay event is evicted to make room, and the frontier
+                # closes just before the group's time.
+                blocked_time = group_time
+                break
             if len(self.replay) + len(group) > self.replay_capacity:
-                if not self._evict_for(len(group)):
+                if not self._evict_for(len(group), trash):
                     blocked_time = group_time
                     break
             for time, order, producer, value in group:
                 seq = self.next_seq
                 self.next_seq += 1
-                self.replay[seq] = _event_dict(seq, time, producer, value)
+                if isinstance(value, _AttachmentRef):
+                    self.attachments[(producer, value.id)]['seq'] = seq
+                self.replay[seq] = self._published_event(seq, time,
+                                                         producer, value)
                 published.append((seq, time, order, producer, value))
         if published:
             order_keys = [item[2] for item in published]
@@ -465,7 +878,7 @@ class Holdback:
         if published or limit is not None:
             journal_events = []
             for seq, time, order, producer, value in published:
-                recorded = _event_dict(seq, time, producer, value)
+                recorded = self._published_event(seq, time, producer, value)
                 recorded['order'] = order
                 journal_events.append(recorded)
             self.storage.append({
@@ -474,12 +887,21 @@ class Holdback:
                 'events': journal_events,
             })
             self._after_commit()
-        events = [_event_dict(seq, time, producer, value)
+        # Data files are unlinked only after the journal commit that
+        # released their last reference.
+        for path in trash:
+            self._remove_file(path)
+        events = [self._published_event(seq, time, producer, value)
                   for seq, time, order, producer, value in published]
         return {'frontier': self.frontier, 'events': events}
 
-    def _evict_for(self, needed):
-        """Evict the earliest acked replay events until ``needed`` slots free."""
+    def _evict_for(self, needed, trash):
+        """Evict the earliest acked replay events until ``needed`` slots free.
+
+        Evicted attachment events whose last reference just disappeared
+        are detached and their data files queued in ``trash`` for the
+        caller to unlink after the drain commit.
+        """
         slots = self.replay_capacity - len(self.replay)
         while slots < needed:
             candidate = None
@@ -489,7 +911,13 @@ class Holdback:
                     candidate = seq
             if candidate is None:
                 return False
-            del self.replay[candidate]
+            event = self.replay.pop(candidate)
+            if 'attachment' in event:
+                attachment = self.attachments.get(
+                    (event['producer'], event['attachment']))
+                if attachment is not None \
+                        and not self._attachment_referenced(attachment):
+                    trash.append(self._detach_attachment(attachment))
             slots += 1
         return True
 
@@ -568,8 +996,16 @@ class Holdback:
             if report['closed']:
                 raise ValueError('report already closed')
             report['closed'] = True
+            trash = []
+            for attachment in list(self.attachments.values()):
+                # A closed report drops its references; reservations no
+                # other reference still needs are released with this reply.
+                if not self._attachment_referenced(attachment):
+                    trash.append(self._detach_attachment(attachment))
             self.storage.append({'kind': 'close_report', 'id': report_id})
             self._after_commit()
+            for path in trash:
+                self._remove_file(path)
             return {'closed': report_id}
         if report['closed']:
             raise ValueError('report already closed')
@@ -837,12 +1273,28 @@ class Holdback:
             'queue': [{'time': time, 'order': order,
                        'producer': producer,
                        **({'redacted': True} if value is REDACTED
+                          else {'attachment': value.id}
+                          if isinstance(value, _AttachmentRef)
                           else {'value': value})}
                       for time, order, producer, value in
                       sorted(self.queue, key=lambda item: item[1])],
             'replay': [dict(self.replay[seq]) for seq in sorted(self.replay)],
             'next_seq': self.next_seq,
             'acked_through': self.acked_through,
+            'attachments_mode': self.attachments_mode,
+            'attachment_last': dict(self.attachment_last),
+            'attachments': [
+                {'producer': attachment['producer'],
+                 'id': attachment['id'],
+                 'time': attachment['time'],
+                 'bytes': attachment['bytes'],
+                 'order': attachment['order'],
+                 'committed': attachment['committed'],
+                 'seq': attachment['seq'],
+                 'chunks': sorted(attachment['chunks'])}
+                for attachment in sorted(
+                    self.attachments.values(),
+                    key=lambda item: (item['producer'], item['id']))],
             'serials': {producer: {'serial': serial, 'time': time,
                                    'value': None if value is REDACTED
                                    else value,
@@ -900,6 +1352,9 @@ class Holdback:
         self.next_report_id = 1
         self.serials = {}
         self.redactions = {}
+        self.attachments = {}
+        self.attachment_last = {}
+        self._attachment_bytes = 0
 
     def _apply_snapshot(self, record):
         if list(record.get('producers', ())) != list(self.producers) \
@@ -916,6 +1371,30 @@ class Holdback:
             if record.get('retention_erase'):
                 self.retention_erase = True
                 self._erase_marker_durable = True
+            if record.get('attachments_mode'):
+                # The directory's durable attachment mode wins over the
+                # constructor switch, exactly like the erase marker.
+                self.attachments_mode = True
+                self._attachment_marker_durable = True
+            self.attachment_last = {
+                producer: int(last)
+                for producer, last
+                in record.get('attachment_last', {}).items()}
+            self.attachments = {}
+            for saved in record.get('attachments', []):
+                attachment = {
+                    'producer': saved['producer'],
+                    'id': saved['id'],
+                    'time': saved['time'],
+                    'bytes': saved['bytes'],
+                    'order': saved['order'],
+                    'committed': saved['committed'],
+                    'seq': saved['seq'],
+                    # Chunk bytes are read back from the data file lazily.
+                    'chunks': {index: None for index in saved['chunks']},
+                }
+                self.attachments[(attachment['producer'],
+                                  attachment['id'])] = attachment
             self.watermarks = {producer: record['watermarks'][producer]
                                for producer in self.producers}
             self.suspended = set(record['suspended'])
@@ -924,7 +1403,12 @@ class Holdback:
             self.arrival = itertools.count(record['next_arrival'])
             self.queue = []
             for entry in record['queue']:
-                value = REDACTED if entry.get('redacted') else entry['value']
+                if entry.get('redacted'):
+                    value = REDACTED
+                elif 'attachment' in entry:
+                    value = _AttachmentRef(entry['attachment'])
+                else:
+                    value = entry['value']
                 heapq.heappush(
                     self.queue,
                     (entry['time'], entry['order'], entry['producer'],
@@ -986,6 +1470,16 @@ class Holdback:
                     self.replay[event['seq']] = _event_dict(
                         event['seq'], event['time'], event['producer'],
                         REDACTED)
+                elif 'attachment' in event:
+                    self.replay[event['seq']] = {
+                        'seq': event['seq'], 'time': event['time'],
+                        'producer': event['producer'],
+                        'attachment': event['attachment'],
+                        'bytes': event['bytes']}
+                    attachment = self.attachments.get(
+                        (event['producer'], event['attachment']))
+                    if attachment is not None:
+                        attachment['seq'] = event['seq']
                 else:
                     self.replay[event['seq']] = {
                         'seq': event['seq'], 'time': event['time'],
@@ -1006,6 +1500,47 @@ class Holdback:
             # first opened with retention_erase=True.
             self.retention_erase = True
             self._erase_marker_durable = True
+        elif kind == 'attachment_mode':
+            # Durable opt-in marker written when a directory is first
+            # opened with attachments=True.
+            self.attachments_mode = True
+            self._attachment_marker_durable = True
+        elif kind == 'attach_begin':
+            attachment = {'producer': record['producer'],
+                          'id': record['id'],
+                          'time': record['time'],
+                          'bytes': record['bytes'],
+                          'order': record['order'],
+                          'committed': False, 'seq': None, 'chunks': {}}
+            self.attachments[(attachment['producer'],
+                              attachment['id'])] = attachment
+            heapq.heappush(
+                self.queue,
+                (attachment['time'], attachment['order'],
+                 attachment['producer'], _AttachmentRef(attachment['id'])))
+            current = next(self.arrival)
+            self.arrival = itertools.count(
+                max(current, attachment['order'] + 1))
+            last = self.attachment_last.get(attachment['producer'], 0)
+            if attachment['id'] > last:
+                self.attachment_last[attachment['producer']] = \
+                    attachment['id']
+        elif kind == 'attach_put':
+            attachment = self.attachments[(record['producer'],
+                                           record['id'])]
+            # The chunk bytes are already durable in the data file; they
+            # are read back lazily on first use.
+            attachment['chunks'][record['index']] = None
+        elif kind == 'attach_commit':
+            self.attachments[(record['producer'],
+                              record['id'])]['committed'] = True
+        elif kind == 'attach_cancel':
+            attachment = self.attachments.pop((record['producer'],
+                                               record['id']))
+            self.queue = [entry for entry in self.queue
+                          if entry[1] != attachment['order']]
+            heapq.heapify(self.queue)
+            self._remove_attachment_file(attachment['order'])
         elif kind == 'open_report':
             self.reports[record['id']] = {
                 'first': record['first'], 'last': record['last'],
@@ -1040,14 +1575,6 @@ class _Storage:
         # Committed length of the journal; replication prefixes refer to it.
         self.offset = self.log.tell()
 
-    def _directory_bytes(self):
-        total = 0
-        for name in os.listdir(self.state_dir):
-            path = os.path.join(self.state_dir, name)
-            if os.path.isfile(path):
-                total += os.path.getsize(path)
-        return total
-
     def append(self, record):
         line = json.dumps(record, separators=(',', ':')).encode('utf-8') \
             + b'\n'
@@ -1059,8 +1586,10 @@ class _Storage:
         # compacted snapshot never exceeds half of it, so even while the old
         # journal and its replacement temporarily coexist, the sum of all
         # regular files in the directory stays below the budget after every
-        # acknowledged write.
-        if self._directory_bytes() > self.budget // 4:
+        # acknowledged write.  The trigger looks at the journal's own
+        # length only: attachment data files in the directory have their
+        # own 8 MiB allowance and must not force a compaction.
+        if self.offset > self.budget // 4:
             self.compact()
             return True
         return False
@@ -1105,6 +1634,10 @@ class _Storage:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
+
+    def fsync_directory(self):
+        """Fsync the state directory itself (a data file was created)."""
+        self._fsync_dir()
 
     def rewrite_snapshot(self, record):
         """Commit a whole-state snapshot as the new journal.
@@ -1198,7 +1731,12 @@ class Connection(socketserver.StreamRequestHandler):
                     result = {'error': str(error)}
                 self.reply(result)
                 continue
-            if len(line) > 2048:
+            if len(line) > 2048 and not (
+                    isinstance(message, dict)
+                    and message.get('op') == 'put_attachment'):
+                # Attachment chunks (256 KiB Base64) are the only frames
+                # allowed beyond the classic request size cap; they still
+                # stay well under the absolute frame limit.
                 self.reply({'error': 'invalid frame size'})
                 return
             try:
@@ -1230,14 +1768,23 @@ if __name__ == '__main__':
     parser.add_argument('--retention-erase', action='store_true',
                         help='enable per-producer payload redaction '
                              '(persistent single-instance mode only)')
+    parser.add_argument('--attachments', action='store_true',
+                        help='enable chunked telemetry attachments '
+                             '(persistent single-instance mode only)')
     parser.add_argument('producers', nargs='+')
     args = parser.parse_args()
     if args.standby and args.retention_erase:
         parser.error('--retention-erase cannot be combined with --standby')
+    if args.standby and args.attachments:
+        parser.error('--attachments cannot be combined with --standby')
+    if args.retention_erase and args.attachments:
+        parser.error('--attachments cannot be combined with '
+                     '--retention-erase')
     buffer = Holdback(args.producers, capacity=args.capacity,
                       state_dir=args.state_dir,
                       replay_capacity=args.replay_capacity,
                       standby=args.standby,
-                      retention_erase=args.retention_erase)
+                      retention_erase=args.retention_erase,
+                      attachments=args.attachments)
     with Server(args.port, buffer) as server:
         server.serve_forever()
