@@ -42,6 +42,16 @@ Once promoted, the standby owns the pending order, publish and acknowledgement p
 
 In persistent mode `offer` may carry a `serial`: an integer from 1 to 2⁶³−1 that increases per producer. The service remembers each producer's last successful numbered submission. Retrying the same serial with the same `time` and `value` returns the original acknowledgement without enqueueing again, regardless of watermark, queue or instance changes; reusing the serial with different content answers `{"error": "offer serial conflict"}` and a smaller serial answers `{"error": "stale offer serial"}`. These checks run before watermark and capacity checks, failed offers consume no serial, and unnumbered offers behave as before.
 
+## Retention erasure (`redact`)
+
+Passing `retention_erase=True` to a persistent `Holdback` opts the directory into producer-cutoff body erasure (the CLI flag is `--retention-erase`). An already existing persistent directory can simply be reopened with the flag; a directory that was never enabled keeps the original interface and behaviour, and once a directory has erase mode on, reopening it without the switch still enforces its boundaries — the durable marker and boundaries live in the state directory, and erased bodies cannot be restored by turning the switch off. Erase mode is single-instance only: constructing a standby with the flag, opening an erase-marked directory as a standby, or calling `prepare_handoff`/`handoff_status`/`promote` on an erase-enabled instance is rejected. TCP remains newline-delimited JSON.
+
+The operator sends `{"op": "redact", "producer": "<registered>", "through": n}` where `n` is an integer in the same range as `offer.time` (`0 <= n < 2⁶³`). The service erases the bodies of that producer's events with `time <= through` and replies `{"redacted_through": <boundary>}`. Each producer has exactly one inclusive boundary that never moves backwards: repeating the same request or sending a smaller legal `through` returns the current boundary with no rewrite; an unknown producer or an out-of-range/non-integer `through` is an error with no side effects. A boundary may lie above the current watermark and every event time. A lost reply is safe to retry with the same request: it returns the already committed boundary.
+
+Erasure replaces only payload bytes. Events inside the range that are still in the queue keep their original slots, arrival orders, watermark/capacity/group behaviour and get their `seq` only when their same-time group is published; no interval is shortened, no sequence number is skipped and no slot is released early. In `drain`, `replay` and `read_report`, an erased event keeps `seq`, `time` and `producer` and carries `"redacted": true` instead of `value` (the key is absent). The replay `first`/`last` interval, `ack` progress, report paging and replay-gap rules are unchanged; events of other producers — including events whose body text is identical — keep their original `value`. Open and closed investigation reports are scrubbed as well, and a redact commit atomically rewrites the journal as a clean whole-state snapshot: when the success reply is sent, every regular file in the state directory (old journal records, closed-report remnants and temp files included) is free of the erased bodies, while the usual disk budget still applies to the directory. The atomic rename is the commit point, so a hard exit before the reply leaves either the pre-erasure directory or the fully erased one — never a half-erased state — and a later reopen restores the boundary, placeholders and all other confirmed writes.
+
+Offers whose event time is at or below the producer's boundary are rejected with `{"error": "retention erased"}`; this judgement runs before serial deduplication, watermark and capacity checks, and a rejected offer consumes no serial. The producer's serial floor is retained even when its last successful numbered event was erased: retrying that serial at its original in-range time is itself answered `retention erased`; reusing the same serial with a time outside the boundary answers `offer serial conflict`, and a smaller serial at an outside time answers `stale offer serial`. Offers outside the boundary are accepted exactly as before.
+
 Python 3.11 standard library. The original synthetic demo runs a loopback server, releases values `[E, W]` at time 10 after suspending the stalled producer, rejects a late value, and accepts time 12 over the original connection.
 
 ```sh
@@ -50,6 +60,8 @@ python3 -B demo.py
 python3 -B holdback.py east west --port 7700
 python3 -B holdback.py east west --capacity 4 --replay-capacity 4 \
     --state-dir ./state --port 7700
+python3 -B holdback.py east west --capacity 4 --replay-capacity 4 \
+    --state-dir ./state --port 7700 --retention-erase
 python3 -B holdback.py east west --capacity 4 --replay-capacity 4 \
     --state-dir ./standby-state --port 7701 --standby
 ```

@@ -26,6 +26,22 @@ requests.  The last successful serial per producer is journaled, so retrying
 the same serial with the same ``time``/``value`` returns the original
 acknowledgement without re-enqueueing, a conflicting reuse is rejected, and a
 smaller serial is reported stale -- all before watermark or capacity checks.
+
+Persistent directories may opt into retention erasure with
+``retention_erase=True`` (an already existing directory is enabled on open).
+The ``redact`` operation advances one never-regressing, per-producer
+event-time boundary and irreversibly replaces every matching payload in the
+pending queue, the online replay window and every report (open or closed)
+with a ``redacted: true`` placeholder while keeping ``seq``/``time``/
+``producer`` and every interval and ordering rule intact.  The commit is an
+atomic whole-file snapshot rewrite, so when the redact reply is sent no file
+in the state directory still contains an erased body (old journal records and
+temp files included).  Offers whose event time is inside a producer's
+boundary are rejected with ``{"error": "retention erased"}`` before serial,
+watermark or capacity checks.  Erase mode is single-instance only: standby
+instances and live handoff are refused.  The durable erase marker and
+boundaries survive restart and stay in effect even if the constructor switch
+is later omitted.
 """
 
 import argparse
@@ -49,10 +65,29 @@ _SYNC_CONNECT_TIMEOUT = 0.4
 _SYNC_IO_TIMEOUT = 0.5
 _SYNC_DEADLINE = 1.0
 
+# Internal queue/replay payload marker for an event body that has been
+# erased by ``redact``.  It is never written to a journal as a user value:
+# persisted and presented events carry ``"redacted": true`` with no
+# ``value`` field instead.  The marker is a unique object so it can never
+# collide with a legal (string) event value.
+REDACTED = object()
+
+
+def _event_dict(seq, time, producer, value):
+    """Public/persisted shape of one published event.
+
+    Erased payloads keep their identity fields and lose ``value`` in favour
+    of the ``redacted`` flag; every other event keeps its original body.
+    """
+    if value is REDACTED:
+        return {'seq': seq, 'time': time, 'producer': producer,
+                'redacted': True}
+    return {'seq': seq, 'time': time, 'producer': producer, 'value': value}
+
 
 class Holdback:
     def __init__(self, producers, capacity=128, state_dir=None,
-                 replay_capacity=None, standby=False):
+                 replay_capacity=None, standby=False, retention_erase=False):
         if state_dir is not None or replay_capacity is not None:
             if state_dir is None or replay_capacity is None:
                 raise ValueError(
@@ -77,6 +112,14 @@ class Holdback:
                 raise ValueError(
                     'need registered producers and positive capacity')
             persistent = False
+        if retention_erase and not persistent:
+            raise ValueError(
+                'retention_erase requires persistent mode '
+                '(state_dir and replay_capacity)')
+        if retention_erase and standby:
+            raise ValueError(
+                'retention erase mode is single-instance and cannot be '
+                'combined with --standby')
         self.producers = tuple(names)
         self.watermarks = dict.fromkeys(self.producers, -1)
         self.suspended = set()
@@ -87,6 +130,14 @@ class Holdback:
         self.arrival = itertools.count()
         self.lock = threading.Lock()
         self.persistent = persistent
+        # Retention erasure.  ``retention_erase`` is the constructor switch
+        # but a directory that was once enabled carries the mode (and every
+        # boundary) in its snapshot/journal, so reopening it without the
+        # switch still enforces erasure and can never resurrect bodies.
+        self.retention_erase = bool(retention_erase)
+        # producer -> the one never-regressing inclusive event-time boundary.
+        self.redactions = {}
+        self._erase_marker_durable = False
         # Handoff state.  A standby instance starts inactive and only begins
         # accepting traffic once it is promoted; the active side of a handoff
         # mirrors its committed journal prefix to the registered standby and,
@@ -102,7 +153,8 @@ class Holdback:
         self._replica_contacted = False
         self._replica_error = None
         # Last successful serial-numbered offer per producer:
-        # producer -> (serial, time, value, reply).
+        # producer -> (serial, time, value, reply).  A scrubbed value is
+        # the REDACTED marker; the serial floor itself is always retained.
         self.serials = {}
         if not persistent:
             self.storage = None
@@ -121,6 +173,15 @@ class Holdback:
             self._replica_offset = self.storage.offset
             if self.standby:
                 self._scan_replica_map()
+            if self.standby and self.retention_erase:
+                raise ValueError(
+                    'retention erase mode does not support standby instances')
+            if self.retention_erase and not self._erase_marker_durable:
+                # Durably mark an already existing directory as erase-enabled
+                # so omitting the switch on a later open cannot turn the
+                # capability off.
+                self.storage.append({'kind': 'erase_mode', 'enabled': True})
+                self._erase_marker_durable = True
         except BaseException:
             self.storage.close()
             raise
@@ -151,6 +212,9 @@ class Holdback:
             op = message.get('op')
             if self.persistent and op in ('prepare_handoff', 'handoff_status',
                                           'promote'):
+                if self.retention_erase:
+                    raise ValueError(
+                        'retention erase mode is single-instance only')
                 return self.handoff(op, message)
             if self.promoted:
                 # The handoff completed: this instance now forwards its own
@@ -160,6 +224,13 @@ class Holdback:
             if op == 'drain':
                 self._require_active()
                 return self.drain()
+            if self.persistent and op == 'redact':
+                if not self.retention_erase:
+                    # Directories that were never enabled keep the original
+                    # operation surface.
+                    raise ValueError('unknown operation')
+                self._require_active()
+                return self.redact(message)
             if self.persistent and op == 'replay':
                 self._require_active()
                 return self.replay_events(message)
@@ -228,6 +299,12 @@ class Holdback:
     def offer(self, producer, time, message):
         value = message.get('value')
         serial = message.get('serial')
+        if self.retention_erase and \
+                time <= self.redactions.get(producer, -1):
+            # The erasure boundary check outranks serial deduplication,
+            # watermark and capacity: any legal offer whose event time falls
+            # inside the erased range is refused and never consumes a serial.
+            raise ValueError('retention erased')
         if serial is not None:
             if type(serial) is not int or not 1 <= serial < 2**63:
                 raise ValueError('invalid offer serial')
@@ -261,6 +338,74 @@ class Holdback:
             self.storage.append(record)
             self._after_commit()
         return reply
+
+    # -------------------------------------------------------------- redaction
+    def redact(self, message):
+        """Advance one producer's erase boundary and wipe matching bodies.
+
+        The boundary is inclusive over event time (``time <= through``), is
+        per producer and never moves backwards.  Validation happens before
+        any state change so an illegal request has no side effect.  The
+        actual erasure is committed by atomically replacing the journal with a
+        snapshot that contains only redacted placeholders; the rename is the
+        single commit point and the reply is only sent after every file in
+        the directory is clean.
+        """
+        producer = message.get('producer')
+        if not isinstance(producer, str) or producer not in self.watermarks:
+            raise ValueError('unknown producer')
+        through = message.get('through')
+        if type(through) is not int or isinstance(through, bool) \
+                or not 0 <= through < 2**63:
+            raise ValueError('invalid redaction through')
+        current = self.redactions.get(producer)
+        if current is not None and through <= current:
+            # A repeated or smaller legal request (including a retry after a
+            # lost reply) observes the committed boundary without rewriting.
+            return {'redacted_through': current}
+        boundary = through if current is None else max(current, through)
+        self.redactions[producer] = boundary
+        self._scrub_producer(producer, boundary)
+        # Whole-state rewrite: the new journal has no erased payload anywhere
+        # (queue, replay window, open and closed reports, serial receipts),
+        # and the atomic replace unlinks every older journal/temp copy.
+        self.storage.rewrite_snapshot(self._snapshot())
+        self._erase_marker_durable = True
+        return {'redacted_through': boundary}
+
+    def _scrub_producer(self, producer, through):
+        """Replace erased payloads with placeholders without touching slots.
+
+        Queue entries keep their exact ``(time, order, producer)`` positions
+        (and therefore capacity, watermark grouping, arrival tie-breaking and
+        seq assignment timing); published and report events keep their
+        ``seq``/interval keys.  Only the body bytes are removed.
+        """
+        self.queue = [
+            (time, order, p,
+             REDACTED if (p == producer and time <= through
+                          and value is not REDACTED) else value)
+            for time, order, p, value in self.queue]
+        heapq.heapify(self.queue)
+        for seq, event in list(self.replay.items()):
+            if event.get('producer') == producer \
+                    and event['time'] <= through and 'value' in event:
+                self.replay[seq] = _event_dict(
+                    seq, event['time'], producer, REDACTED)
+        for report in self.reports.values():
+            events = report['events']
+            for seq, event in list(events.items()):
+                if event.get('producer') == producer \
+                        and event['time'] <= through and 'value' in event:
+                    events[seq] = _event_dict(
+                        seq, event['time'], producer, REDACTED)
+        remembered = self.serials.get(producer)
+        if remembered is not None and remembered[1] <= through \
+                and remembered[2] is not REDACTED:
+            serial, serial_time, _value, reply = remembered
+            # Keep the serial floor (and receipt) but drop the remembered
+            # body so the snapshot cannot carry it.
+            self.serials[producer] = (serial, serial_time, REDACTED, reply)
 
     # ------------------------------------------------------------------- drain
     def drain(self):
@@ -306,8 +451,7 @@ class Holdback:
             for time, order, producer, value in group:
                 seq = self.next_seq
                 self.next_seq += 1
-                self.replay[seq] = {'seq': seq, 'time': time,
-                                    'producer': producer, 'value': value}
+                self.replay[seq] = _event_dict(seq, time, producer, value)
                 published.append((seq, time, order, producer, value))
         if published:
             order_keys = [item[2] for item in published]
@@ -319,17 +463,18 @@ class Holdback:
         elif limit is not None:
             self.frontier = limit
         if published or limit is not None:
+            journal_events = []
+            for seq, time, order, producer, value in published:
+                recorded = _event_dict(seq, time, producer, value)
+                recorded['order'] = order
+                journal_events.append(recorded)
             self.storage.append({
                 'kind': 'drain',
                 'frontier': self.frontier,
-                'events': [
-                    {'seq': seq, 'time': time, 'order': order,
-                     'producer': producer, 'value': value}
-                    for seq, time, order, producer, value in published],
+                'events': journal_events,
             })
             self._after_commit()
-        events = [{'seq': seq, 'time': time, 'producer': producer,
-                   'value': value}
+        events = [_event_dict(seq, time, producer, value)
                   for seq, time, order, producer, value in published]
         return {'frontier': self.frontier, 'events': events}
 
@@ -600,6 +745,9 @@ class Holdback:
                 # Already promoted (or not a replica at all): the local
                 # journal is authoritative, nothing to apply.
                 return {'replicated': self._replica_offset}
+            if self.retention_erase:
+                return {'error': 'retention erase mode is single-instance '
+                                  'only'}
             if type(tip) is not int or tip < 0:
                 raise ValueError('invalid replica frame')
             if record is None:
@@ -679,26 +827,33 @@ class Holdback:
             'producers': list(self.producers),
             'capacity': self.capacity,
             'replay_capacity': self.replay_capacity,
+            'retention_erase': self.retention_erase,
+            'redactions': dict(self.redactions),
             'watermarks': self.watermarks,
             'suspended': sorted(self.suspended),
             'frontier': self.frontier,
             'generation': self.generation,
             'next_arrival': next_arrival,
             'queue': [{'time': time, 'order': order,
-                       'producer': producer, 'value': value}
+                       'producer': producer,
+                       **({'redacted': True} if value is REDACTED
+                          else {'value': value})}
                       for time, order, producer, value in
                       sorted(self.queue, key=lambda item: item[1])],
-            'replay': [self.replay[seq] for seq in sorted(self.replay)],
+            'replay': [dict(self.replay[seq]) for seq in sorted(self.replay)],
             'next_seq': self.next_seq,
             'acked_through': self.acked_through,
             'serials': {producer: {'serial': serial, 'time': time,
-                                   'value': value, 'reply': reply}
+                                   'value': None if value is REDACTED
+                                   else value,
+                                   'redacted': value is REDACTED,
+                                   'reply': reply}
                         for producer, (serial, time, value, reply)
                         in self.serials.items()},
             'reports': [{'id': report_id, 'first': report['first'],
                          'last': report['last'],
                          'closed': report['closed'],
-                         'events': [report['events'][seq]
+                         'events': [dict(report['events'][seq])
                                     for seq in sorted(report['events'])]}
                         for report_id, report in sorted(self.reports.items())],
             'next_report_id': self.next_report_id,
@@ -744,6 +899,7 @@ class Holdback:
         self.reports = {}
         self.next_report_id = 1
         self.serials = {}
+        self.redactions = {}
 
     def _apply_snapshot(self, record):
         if list(record.get('producers', ())) != list(self.producers) \
@@ -751,6 +907,15 @@ class Holdback:
                 or record.get('replay_capacity') != self.replay_capacity:
             raise ValueError('state directory configuration mismatch')
         try:
+            # The directory's durable erase mode wins over the constructor
+            # switch: once a directory has been erase-enabled, omitting
+            # retention_erase on reopen must not disable enforcement.
+            self.redactions = {producer: int(through)
+                               for producer, through
+                               in record.get('redactions', {}).items()}
+            if record.get('retention_erase'):
+                self.retention_erase = True
+                self._erase_marker_durable = True
             self.watermarks = {producer: record['watermarks'][producer]
                                for producer in self.producers}
             self.suspended = set(record['suspended'])
@@ -759,10 +924,11 @@ class Holdback:
             self.arrival = itertools.count(record['next_arrival'])
             self.queue = []
             for entry in record['queue']:
+                value = REDACTED if entry.get('redacted') else entry['value']
                 heapq.heappush(
                     self.queue,
                     (entry['time'], entry['order'], entry['producer'],
-                     entry['value']))
+                     value))
             self.replay = {event['seq']: dict(event)
                            for event in record['replay']}
             self.next_seq = record['next_seq']
@@ -778,7 +944,9 @@ class Holdback:
                 }
             self.next_report_id = record['next_report_id']
             self.serials = {
-                producer: (saved['serial'], saved['time'], saved['value'],
+                producer: (saved['serial'], saved['time'],
+                           REDACTED if saved.get('redacted')
+                           else saved['value'],
                            saved['reply'])
                 for producer, saved in record.get('serials', {}).items()}
         except (KeyError, TypeError) as error:
@@ -814,9 +982,15 @@ class Holdback:
                           if entry[1] not in order_keys]
             heapq.heapify(self.queue)
             for event in record['events']:
-                self.replay[event['seq']] = {
-                    'seq': event['seq'], 'time': event['time'],
-                    'producer': event['producer'], 'value': event['value']}
+                if event.get('redacted'):
+                    self.replay[event['seq']] = _event_dict(
+                        event['seq'], event['time'], event['producer'],
+                        REDACTED)
+                else:
+                    self.replay[event['seq']] = {
+                        'seq': event['seq'], 'time': event['time'],
+                        'producer': event['producer'],
+                        'value': event['value']}
                 self.next_seq = max(self.next_seq, event['seq'] + 1)
             # Rebuild the bounded online window: journal replay does not
             # record individual evictions, only the surviving snapshot does.
@@ -827,6 +1001,11 @@ class Holdback:
             self.frontier = record['frontier']
         elif kind == 'ack':
             self.acked_through = max(self.acked_through, record['through'])
+        elif kind == 'erase_mode':
+            # Durable opt-in marker written when an existing directory is
+            # first opened with retention_erase=True.
+            self.retention_erase = True
+            self._erase_marker_durable = True
         elif kind == 'open_report':
             self.reports[record['id']] = {
                 'first': record['first'], 'last': record['last'],
@@ -918,11 +1097,49 @@ class _Storage:
         self.log = open(self.path, 'a+b')
         self.log.seek(0, os.SEEK_END)
         self.offset = self.log.tell()
+        self._fsync_dir()
+
+    def _fsync_dir(self):
         directory_fd = os.open(self.state_dir, os.O_RDONLY)
         try:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
+
+    def rewrite_snapshot(self, record):
+        """Commit a whole-state snapshot as the new journal.
+
+        Retention erasure uses this instead of an append-plus-compact so that
+        the erase commit is a single atomic rename: a crash before the rename
+        leaves the previous journal untouched (pre-erasure state), a crash
+        after it leaves the complete redacted snapshot (fully erased state)
+        -- there is no observable intermediate.  The replacement snapshot is
+        built from already scrubbed in-memory state, and every other regular
+        file in the directory (including a temp file left by an earlier
+        crash) is removed, so no erased body copy survives in the directory.
+        """
+        data = json.dumps(record, separators=(',', ':')).encode('utf-8') \
+            + b'\n'
+        if len(data) > self.budget // 2:
+            raise RuntimeError('state directory budget exhausted')
+        # Opening the canonical temp with 'wb' truncates any stale temp that
+        # might still contain older payloads before we write the clean data.
+        with open(self.tmp_path, 'wb') as tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(self.tmp_path, self.path)
+        self.log.close()
+        self.log = open(self.path, 'a+b')
+        self.log.seek(0, os.SEEK_END)
+        self.offset = self.log.tell()
+        self._fsync_dir()
+        journal_abs = os.path.abspath(self.path)
+        for name in os.listdir(self.state_dir):
+            full = os.path.join(self.state_dir, name)
+            if os.path.abspath(full) != journal_abs and os.path.isfile(full):
+                os.unlink(full)
+        self._fsync_dir()
 
     def load(self):
         self.log.seek(0)
@@ -1010,11 +1227,17 @@ if __name__ == '__main__':
     parser.add_argument('--state-dir')
     parser.add_argument('--replay-capacity', type=int)
     parser.add_argument('--standby', action='store_true')
+    parser.add_argument('--retention-erase', action='store_true',
+                        help='enable per-producer payload redaction '
+                             '(persistent single-instance mode only)')
     parser.add_argument('producers', nargs='+')
     args = parser.parse_args()
+    if args.standby and args.retention_erase:
+        parser.error('--retention-erase cannot be combined with --standby')
     buffer = Holdback(args.producers, capacity=args.capacity,
                       state_dir=args.state_dir,
                       replay_capacity=args.replay_capacity,
-                      standby=args.standby)
+                      standby=args.standby,
+                      retention_erase=args.retention_erase)
     with Server(args.port, buffer) as server:
         server.serve_forever()
