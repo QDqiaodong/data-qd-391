@@ -1,8 +1,30 @@
 # Event-time holdback service
 
-A trusted local telemetry ingest service accepts newline-delimited JSON over persistent TCP connections. Registered producers `offer` a short text event with an integer `time`, then publish a `watermark` that confirms no more events through that time. `drain` releases events in chronological order, with arrival order breaking ties, through the lowest active producer watermark. When every producer is suspended, the frontier stays unchanged. Draining removes events and state lives in memory.
+A trusted local telemetry ingest service accepts newline-delimited JSON over persistent TCP connections. Registered producers `offer` a short text event with an integer `time`, then publish a `watermark` that confirms no more events through that time. `drain` releases events in chronological order, with arrival order breaking ties, through the lowest active producer watermark. When every producer is suspended, the frontier stays unchanged. Draining removes events and, by default, state lives in memory.
 
 Operators can `suspend` a stalled producer and later `resume` it with a watermark at or beyond the current frontier. Membership updates require the current `generation`, starting at zero. The server retains queued events from suspended producers and rejects new events at or below a committed frontier or producer watermark. A full queue rejects the new event.
+
+## Persistent mode
+
+Passing both `state_dir` and `replay_capacity` switches a `Holdback` into durable mode. State is kept in a dedicated directory and every successful write is fsynced to an append-only JSON-line journal before its acknowledgement is returned, so a process that exits abruptly can be reopened with the same configuration and directory and recover:
+
+- the pending queue with arrival-order tie breaking,
+- producer watermarks, suspended members and the membership generation,
+- the closed frontier and the publish position (per-event sequence numbers),
+- audit acknowledgement progress, and
+- open investigation reports.
+
+Construction enforces `1 <= capacity <= replay_capacity <= 128`, between 1 and 128 distinct non-empty producer names of at most 64 UTF-8 bytes each, and raises `ValueError` otherwise. With neither keyword supplied the original in-memory behavior, TCP JSON-line protocol and response shapes are unchanged.
+
+Published events carry a `seq` that starts at 1 and increases without gaps. `drain` still returns `frontier` and `events`; each event gains its `seq`. The online replay window keeps at most `replay_capacity` events and only evicts the earliest *acked* events, and only as many as a publish needs to make room. The whole pending queue therefore occupies at most one replay window. Events are released one same-time group at a time within the active watermark: the first group that does not fit (or is not yet watermarked) is retained wholesale and the frontier stops one before that group's time. `resume` is judged against the actually closed frontier.
+
+Auditors confirm the contiguous prefix durably stored downstream with `{"op": "ack", "through": n}`, receiving `{"acked": n}`. `through` ranges from 0 to the last published sequence; repeated or smaller legal values return the current progress without changing it.
+
+Subscribers page the online window with `{"op": "replay", "after": s, "limit": n}` where `after >= 0` and `1 <= limit <= 128`. The reply carries the full retained interval as `first` and `last` (an empty interval is encoded `first = last + 1`) plus the events with `seq > after`. `after < first - 1` answers `{"error": "replay gap"}` with the interval; `after > last` or invalid parameters are errors. Failed reads never advance state.
+
+Investigators call `open_report` to freeze the currently replayable interval and its contents and receive a `report_id`. `read_report` pages that frozen snapshot with the same paging and gap rules, and `close_report` releases it. At most one report may be open at a time; a conflicting open, an unknown or already-closed id is an error, and closed ids can never be reused. Eviction from the live window never removes content from an open report, and opening a report never changes drain eligibility.
+
+After every successful write acknowledgement, the sum of the logical lengths of all regular files in the state directory (journal and temporary files included) stays within `256 KiB + 4 KiB × (capacity + 2 × replay_capacity)`, including while reports stay open and the queue keeps draining and acknowledging. The journal compacts to a whole-file snapshot once it crosses a quarter of that budget.
 
 Python 3.11 standard library. The original synthetic demo runs a loopback server, releases values `[E, W]` at time 10 after suspending the stalled producer, rejects a late value, and accepts time 12 over the original connection.
 
@@ -10,4 +32,6 @@ Python 3.11 standard library. The original synthetic demo runs a loopback server
 python3 -B -m unittest -v
 python3 -B demo.py
 python3 -B holdback.py east west --port 7700
+python3 -B holdback.py east west --capacity 4 --replay-capacity 4 \
+    --state-dir ./state --port 7700
 ```
