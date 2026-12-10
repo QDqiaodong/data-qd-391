@@ -26,6 +26,22 @@ Investigators call `open_report` to freeze the currently replayable interval and
 
 After every successful write acknowledgement, the sum of the logical lengths of all regular files in the state directory (journal and temporary files included) stays within `256 KiB + 4 KiB × (capacity + 2 × replay_capacity)`, including while reports stay open and the queue keeps draining and acknowledging. The journal compacts to a whole-file snapshot once it crosses a quarter of that budget.
 
+## Live handoff to a standby
+
+A persistent instance can hand service over to a spare without dropping collector connections. Start the spare with `--standby`, its own state directory, and the same producers and capacity configuration; until it takes over it answers `offer`, `watermark` and `drain` with `{"error": "standby inactive"}`.
+
+On the in-service instance:
+
+- `{"op": "prepare_handoff", "port": p}` registers the standby's local TCP port and returns `{"preparing": true}`. One target is registered at a time; re-registering the same target is allowed, switching targets is rejected. From then on every committed journal prefix is mirrored to the standby in the background, including after the standby restarts or the journal compacts.
+- `{"op": "handoff_status"}` returns `{"ready": bool}`; `true` means the standby has persistently received the complete committed prefix so far.
+- `{"op": "promote"}` switches over. While the standby is unreachable or behind it fails with `{"error": "standby not current"}` and the in-service instance keeps accepting writes. On success it returns `{"active": true}` (retries return the same), the standby becomes the active instance, and the original instance transparently proxies its own connections to it, so the original connection and direct connections to the standby observe the same active queue and publish sequence.
+
+Once promoted, the standby owns the pending order, publish and acknowledgement progress, membership state and open reports; the original instance and its state directory can be retired, and the promoted instance reopened from its own directory keeps serving independently.
+
+## Idempotent serial offers
+
+In persistent mode `offer` may carry a `serial`: an integer from 1 to 2⁶³−1 that increases per producer. The service remembers each producer's last successful numbered submission. Retrying the same serial with the same `time` and `value` returns the original acknowledgement without enqueueing again, regardless of watermark, queue or instance changes; reusing the serial with different content answers `{"error": "offer serial conflict"}` and a smaller serial answers `{"error": "stale offer serial"}`. These checks run before watermark and capacity checks, failed offers consume no serial, and unnumbered offers behave as before.
+
 Python 3.11 standard library. The original synthetic demo runs a loopback server, releases values `[E, W]` at time 10 after suspending the stalled producer, rejects a late value, and accepts time 12 over the original connection.
 
 ```sh
@@ -34,4 +50,6 @@ python3 -B demo.py
 python3 -B holdback.py east west --port 7700
 python3 -B holdback.py east west --capacity 4 --replay-capacity 4 \
     --state-dir ./state --port 7700
+python3 -B holdback.py east west --capacity 4 --replay-capacity 4 \
+    --state-dir ./standby-state --port 7701 --standby
 ```
