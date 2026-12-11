@@ -26,6 +26,14 @@ Investigators call `open_report` to freeze the currently replayable interval and
 
 After every successful write acknowledgement, the sum of the logical lengths of all regular files in the state directory (journal and temporary files included) stays within `256 KiB + 4 KiB × (capacity + 2 × replay_capacity)`, including while reports stay open and the queue keeps draining and acknowledging. The journal compacts to a whole-file snapshot once it crosses a quarter of that budget.
 
+### Storage-fault tolerance (plain single-instance mode)
+
+A plain persistent instance (no attachments, retention erasure or handoff) keeps serving audit traffic while its state directory is stalled or temporarily full. Writes run through a group-commit pipeline: concurrently arriving requests are staged on a private shadow copy of the last committed state and then made durable together with a single fsync, so a burst of small requests on a slow disk costs one sync rather than one per request. A short state lock guards only the in-memory committed state and is never held across disk I/O.
+
+While a write is waiting on storage, other established connections keep answering from the most recently committed state. `replay` and `read_report` return the previously committed interval and contents, and an `ack` whose `through` exceeds the committed last sequence is rejected with `{"error": "ack beyond committed sequence"}` even when an in-flight publishing batch already assigns that sequence; each of these reads or rejections completes without waiting for the writer. A legal `ack` still goes to disk before it can succeed.
+
+A write that cannot be persisted because the directory is temporarily unable to take more bytes answers `{"error": "storage unavailable"}` on the same open connection. The journal is rolled back to its last committed prefix, the shadow is discarded, and no business side effect survives — not even after a reopen — so the four effects of one `drain` (pending removal, frontier advance, sequence assignment and replay eviction) always become visible together, only once durable. On recovery the original connection can simply retry the same operation. If a process exits abruptly before a reply is sent, that write is either fully present or fully absent, while every write whose success reply was already delivered is retained.
+
 ## Live handoff to a standby
 
 A persistent instance can hand service over to a spare without dropping collector connections. Start the spare with `--standby`, its own state directory, and the same producers and capacity configuration; until it takes over it answers `offer`, `watermark` and `drain` with `{"error": "standby inactive"}`.

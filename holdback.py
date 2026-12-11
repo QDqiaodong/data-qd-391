@@ -67,6 +67,7 @@ operation or live handoff.
 import argparse
 import base64
 import heapq
+import inspect
 import itertools
 import json
 import os
@@ -86,6 +87,22 @@ _SYNC_CONNECT_TIMEOUT = 0.4
 _SYNC_IO_TIMEOUT = 0.5
 _SYNC_DEADLINE = 1.0
 
+# Group-commit batching window for plain persistent instances.  A batch leader
+# keeps collecting concurrently arriving writers while newcomers keep joining
+# (the quiet period resets on every join), bounded by the overall grace cap so
+# a lone writer never waits long.  One fsync then durably commits the whole
+# batch atomically.
+_GROUP_QUIET = 0.001
+_GROUP_GRACE = 0.01
+
+# Operations supported by the plain single-instance group-commit path.  The
+# retention-erasure, attachment and handoff features keep their legacy
+# lock-and-journal flow.
+_PLAIN_WRITE_OPS = frozenset((
+    'offer', 'watermark', 'suspend', 'resume', 'drain', 'ack',
+    'open_report', 'close_report'))
+_PLAIN_READ_OPS = frozenset(('replay', 'read_report'))
+
 # Attachments upload in 256 KiB chunks and the whole instance reserves at
 # most 8 MiB of declared attachment data at any time.  Chunk bytes live in
 # per-attachment data files named ``holdback.att-<arrival order>`` inside
@@ -100,6 +117,40 @@ _ATTACHMENT_FILE_PREFIX = 'holdback.att-'
 # ``value`` field instead.  The marker is a unique object so it can never
 # collide with a legal (string) event value.
 REDACTED = object()
+
+
+class StorageUnavailable(Exception):
+    """Raised when a durable write cannot be persisted because the state
+    directory is temporarily unable to take more bytes (e.g. ENOSPC) or its
+    fsync stalls into a failure.  The failed write has no business side
+    effect and the caller's connection stays open."""
+
+
+def next_arrival(queue):
+    """Next arrival counter value implied by a queue's recorded orders."""
+    value = 0
+    for _time, order, _producer, _value in queue:
+        value = max(value, order + 1)
+    return value
+
+
+class _Shadow:
+    """Private working copy of the plain mutable state for one commit batch.
+
+    Every writer in the batch stages against the same shadow under the commit
+    lock; readers only ever see the committed state behind the short state
+    lock.  The shadow is either published wholesale after a successful fsync
+    or discarded on a storage failure.
+    """
+
+    __slots__ = ('producers', 'capacity', 'replay_capacity', 'watermarks',
+                 'suspended', 'frontier', 'generation', 'arrival', 'queue',
+                 'replay', 'next_seq', 'acked_through', 'reports',
+                 'next_report_id', 'serials')
+
+    def __init__(self, **state):
+        for name, value in state.items():
+            setattr(self, name, value)
 
 
 class _AttachmentRef:
@@ -197,6 +248,15 @@ class Holdback:
         self.queue = []
         self.arrival = itertools.count()
         self.lock = threading.Lock()
+        # The commit lock serialises durable write batches but is never held
+        # while the disk is being waited on: a batch leader stages every
+        # request on a private shadow state, releases this lock for the
+        # fsync, then reacquires it to publish.  The plain state lock above
+        # only guards in-memory state and is taken for the briefest moment,
+        # so audit-side reads keep answering while storage is stalled.
+        self.commit_lock = threading.Lock()
+        self.commit_cv = threading.Condition(self.commit_lock)
+        self.commit_group = None
         self.persistent = persistent
         # Retention erasure.  ``retention_erase`` is the constructor switch
         # but a directory that was once enabled carries the mode (and every
@@ -307,22 +367,41 @@ class Holdback:
     def apply(self, message):
         if not isinstance(message, dict):
             raise ValueError('expected request object')
+        op = message.get('op')
+        if self.persistent and self._plain_mode():
+            if op in _PLAIN_WRITE_OPS:
+                return self._plain_write(op, message)
+            if op in _PLAIN_READ_OPS:
+                self._require_active()
+                return self._plain_read(op, message)
+        with self.commit_lock:
+            return self._apply_legacy(message)
+
+    def _plain_mode(self):
+        """Whether this persistent instance uses the plain single-instance
+        group-commit path (attachments, retention erasure and handoff traffic
+        keep the legacy serialised flow)."""
+        return not self.retention_erase and not self.attachments_mode \
+            and not self.standby and not self.promoted \
+            and self.handoff_target is None
+
+    def _apply_legacy(self, message):
+        op = message.get('op')
+        if self.persistent and op in ('prepare_handoff', 'handoff_status',
+                                      'promote'):
+            if self.retention_erase:
+                raise ValueError(
+                    'retention erase mode is single-instance only')
+            if self.attachments_mode:
+                raise ValueError(
+                    'attachment mode is single-instance only')
+            return self.handoff(op, message)
+        if self.promoted:
+            # The handoff completed: this instance now forwards its own
+            # connections to the promoted standby, so both paths observe the
+            # same active queue and publish sequence.
+            return self._proxy(message)
         with self.lock:
-            op = message.get('op')
-            if self.persistent and op in ('prepare_handoff', 'handoff_status',
-                                          'promote'):
-                if self.retention_erase:
-                    raise ValueError(
-                        'retention erase mode is single-instance only')
-                if self.attachments_mode:
-                    raise ValueError(
-                        'attachment mode is single-instance only')
-                return self.handoff(op, message)
-            if self.promoted:
-                # The handoff completed: this instance now forwards its own
-                # connections to the promoted standby, so both paths observe
-                # the same active queue and publish sequence.
-                return self._proxy(message)
             if op == 'drain':
                 self._require_active()
                 return self.drain()
@@ -354,7 +433,8 @@ class Holdback:
                 self._require_active()
                 return self.attachment(op, message)
             producer = message.get('producer')
-            if not isinstance(producer, str) or producer not in self.watermarks:
+            if not isinstance(producer, str) \
+                    or producer not in self.watermarks:
                 raise ValueError('unknown producer')
             if op in ('suspend', 'resume'):
                 self._require_active()
@@ -381,6 +461,457 @@ class Holdback:
     def _require_active(self):
         if self.role != 'active':
             raise ValueError('standby inactive')
+
+    # ------------------------------------------------- plain group-commit core
+    def _committed_tail(self):
+        """Highest sequence durably committed (0 before any publish).
+
+        Reads and the out-of-range ``ack`` rejection judge against this
+        committed tip, never against a batch that is still in flight, so they
+        keep answering from the last committed state while storage is stalled.
+        """
+        with self.lock:
+            return self.next_seq - 1
+
+    def _plain_read(self, op, message):
+        with self.lock:
+            if op == 'replay':
+                return self.replay_events(message)
+            # read_report only: open/close are writes handled by the batch.
+            return self.report(op, message)
+
+    def _plain_write(self, op, message):
+        """Run one plain-instance write through the group-commit pipeline.
+
+        Validation failures are answered immediately with no side effect.
+        Successful staging joins a shared batch; one fsync durably commits
+        every staged record atomically, and the batch's shadow state is
+        published only after that.  A storage failure rolls the journal back
+        to its last committed prefix, discards the shadow and answers every
+        member ``storage unavailable`` on its original connection.
+        """
+        self._require_active()
+        if op == 'ack':
+            # An ``ack`` beyond the committed tip is refused from the
+            # committed state alone -- even while another connection's
+            # publishing batch already contains that sequence -- and must
+            # never wait on the stalled writer.
+            through = message.get('through')
+            if type(through) is not int or isinstance(through, bool) \
+                    or through < 0 or through > self._committed_tail():
+                if type(through) is int and not isinstance(through, bool) \
+                        and through > self._committed_tail():
+                    raise ValueError('ack beyond committed sequence')
+                raise ValueError('through must be between 0 and the last '
+                                 'published sequence')
+        with self.commit_cv:
+            while True:
+                current = self.commit_group
+                if current is None or current.sealed:
+                    # At most one batch is in flight at a time.  Wait on the
+                    # exact batch object's completion rather than polling the
+                    # shared reference, so a spurious wakeup between the
+                    # publish and the reference swap cannot snapshot a stale
+                    # frontier and build a shadow on out-of-date committed
+                    # state.
+                    if current is not None:
+                        while not current.done:
+                            self.commit_cv.wait()
+                        # Another writer may already have opened the next
+                        # batch during the notify burst; re-evaluate rather
+                        # than acting on the now-completed object.
+                        continue
+                    # Stage the leader's own request before opening the
+                    # batch, so an invalid leader request never creates an
+                    # empty group that other writers could join.
+                    shadow = self._snapshot_shadow()
+                    try:
+                        record, reply = self._stage_plain(op, message,
+                                                          shadow)
+                    except ValueError:
+                        self.commit_cv.notify_all()
+                        raise
+                    group = self._CommitGroup(shadow)
+                    self.commit_group = group
+                    leader = True
+                    slot = {'record': record, 'reply': reply,
+                            'error': None}
+                    group.members.append(slot)
+                    self.commit_cv.notify_all()
+                    break
+                # An open, unsealed batch: join its shadow directly.
+                group = current
+                leader = False
+                slot = {'record': None, 'reply': None, 'error': None}
+                group.members.append(slot)
+                try:
+                    record, reply = self._stage_plain(
+                        op, message, group.shadow)
+                except ValueError:
+                    group.members.pop()
+                    # An invalid request adds no member; if it was the only
+                    # reason the leader's quiet window was open, sealing now
+                    # lets the valid batch proceed without waiting out the
+                    # full grace period.
+                    if not group.members:
+                        group.sealed = True
+                    self.commit_cv.notify_all()
+                    raise
+                slot['record'] = record
+                slot['reply'] = reply
+                self.commit_cv.notify_all()
+                break
+            if not leader:
+                # Wait until the whole durability cycle (including the
+                # fsync) finishes, never merely until the batch is sealed.
+                while not group.done:
+                    self.commit_cv.wait()
+                if slot['error'] is not None:
+                    raise slot['error']
+                return slot['reply']
+        # Leader path: the condition variable is released while the disk is
+        # being waited on, so reads and newcomers never block on the fsync.
+        self._collect_group(group)
+        self._commit_group(group)
+        if slot['error'] is not None:
+            raise slot['error']
+        return slot['reply']
+
+    def _collect_group(self, group):
+        """Gather concurrently arriving writers into the leader's batch.
+
+        The quiet period resets whenever a new member joins, bounded by an
+        overall grace cap so a lone writer is never delayed significantly.
+        """
+        deadline = time.monotonic() + _GROUP_GRACE
+        with self.commit_cv:
+            quiet = None
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+                timeout = deadline - now
+                if quiet is not None:
+                    timeout = min(timeout, max(0.0, quiet - now))
+                joined = len(group.members)
+                self.commit_cv.wait(timeout=timeout)
+                now = time.monotonic()
+                if len(group.members) != joined:
+                    quiet = now + _GROUP_QUIET
+                elif quiet is not None and now >= quiet:
+                    break
+            group.sealed = True
+            self.commit_cv.notify_all()
+
+    def _commit_group(self, group):
+        """Durably commit one sealed batch and publish or roll it back."""
+        records = [member['record'] for member in group.members
+                   if member['record'] is not None]
+        with self.commit_cv:
+            group.in_flight = True
+        try:
+            if records:
+                self.storage.commit_group(
+                    records, lambda shadow=group.shadow: self._snapshot(shadow))
+        except OSError as error:
+            # Temporary storage failure: the journal is back at its last
+            # committed prefix and no shadow state is published, so the
+            # failed batch leaves no business side effect and survives a
+            # hard exit as never having happened.
+            unavailable = StorageUnavailable(error)
+            with self.commit_cv:
+                group.in_flight = False
+                group.done = True
+                for member in group.members:
+                    member['error'] = unavailable
+                self.commit_group = None
+                self.commit_cv.notify_all()
+            return
+        with self.lock:
+            self._publish_shadow(group.shadow)
+        with self.commit_cv:
+            group.in_flight = False
+            group.done = True
+            self.commit_group = None
+            self.commit_cv.notify_all()
+
+    class _CommitGroup:
+        """One in-flight durability batch and its private working state."""
+
+        __slots__ = ('shadow', 'members', 'sealed', 'in_flight', 'done')
+
+        def __init__(self, shadow):
+            self.shadow = shadow
+            self.members = []
+            self.sealed = False
+            self.in_flight = False
+            self.done = False
+
+    # ------------------------------------------------------------- shadow state
+    def _snapshot_shadow(self):
+        """Copy every mutable piece of the committed plain state.
+
+        The copy is deep enough for the supported plain operations: they
+        replace containers wholesale on publish rather than mutating nested
+        event dictionaries in place, so shallow-copying those dicts is safe.
+        """
+        with self.lock:
+            return _Shadow(
+                producers=self.producers,
+                capacity=self.capacity,
+                replay_capacity=self.replay_capacity,
+                watermarks=dict(self.watermarks),
+                suspended=set(self.suspended),
+                frontier=self.frontier,
+                generation=self.generation,
+                arrival=next_arrival(self.queue),
+                queue=[entry for entry in self.queue],
+                replay=dict(self.replay),
+                next_seq=self.next_seq,
+                acked_through=self.acked_through,
+                reports={report_id: {
+                    'first': report['first'], 'last': report['last'],
+                    'closed': report['closed'],
+                    'events': dict(report['events'])}
+                    for report_id, report in self.reports.items()},
+                next_report_id=self.next_report_id,
+                serials=dict(self.serials))
+
+    def _publish_shadow(self, shadow):
+        """Atomically install a successfully committed batch's state."""
+        self.watermarks = dict(shadow.watermarks)
+        self.suspended = set(shadow.suspended)
+        self.frontier = shadow.frontier
+        self.generation = shadow.generation
+        self.arrival = itertools.count(shadow.arrival)
+        self.queue = [entry for entry in shadow.queue]
+        heapq.heapify(self.queue)
+        self.replay = dict(shadow.replay)
+        self.next_seq = shadow.next_seq
+        self.acked_through = shadow.acked_through
+        self.reports = {report_id: {
+            'first': report['first'], 'last': report['last'],
+            'closed': report['closed'],
+            'events': dict(report['events'])}
+            for report_id, report in shadow.reports.items()}
+        self.next_report_id = shadow.next_report_id
+        self.serials = dict(shadow.serials)
+
+    def _stage_plain(self, op, message, shadow):
+        """Validate and stage one write on a batch shadow.
+
+        Returns ``(record, reply)`` where ``record`` is the journal record to
+        persist (``None`` for a no-op write that needs no durability) and
+        ``reply`` is the acknowledgement to return after the batch commits.
+        Raises ``ValueError`` for an illegal request, in which case nothing
+        is staged.
+        """
+        if op == 'drain':
+            return self._stage_drain(message, shadow)
+        if op == 'ack':
+            return self._stage_ack(message, shadow)
+        if op == 'open_report':
+            return self._stage_open_report(shadow)
+        if op == 'close_report':
+            return self._stage_close_report(message, shadow)
+        producer = message.get('producer')
+        if not isinstance(producer, str) \
+                or producer not in shadow.watermarks:
+            raise ValueError('unknown producer')
+        if op in ('suspend', 'resume'):
+            return self._stage_change(op, producer, message, shadow)
+        if producer in shadow.suspended:
+            raise ValueError('producer suspended')
+        event_time = self.time(message)
+        if op == 'watermark':
+            if event_time < shadow.watermarks[producer]:
+                raise ValueError('watermark regressed')
+            shadow.watermarks[producer] = event_time
+            return ({'kind': 'watermark', 'producer': producer,
+                     'time': event_time}, {'watermark': event_time})
+        if op == 'offer':
+            return self._stage_offer(producer, event_time, message, shadow)
+        raise ValueError('unknown operation')
+
+    def _stage_offer(self, producer, event_time, message, shadow):
+        value = message.get('value')
+        serial = message.get('serial')
+        if serial is not None:
+            if type(serial) is not int or isinstance(serial, bool) \
+                    or not 1 <= serial < 2**63:
+                raise ValueError('invalid offer serial')
+            last = shadow.serials.get(producer)
+            if last is not None:
+                last_serial, last_time, last_value, last_reply = last
+                if serial == last_serial:
+                    # Serial checks outrank watermark and capacity checks:
+                    # a faithful retry always returns the original receipt
+                    # without enqueueing again, a conflicting reuse errors.
+                    if event_time == last_time and value == last_value:
+                        return None, dict(last_reply)
+                    raise ValueError('offer serial conflict')
+                if serial < last_serial:
+                    raise ValueError('stale offer serial')
+        if event_time <= max(shadow.frontier,
+                             shadow.watermarks[producer]):
+            raise ValueError('event arrived after its watermark')
+        if not isinstance(value, str) or len(value) > 128:
+            raise ValueError('expected a short event value')
+        if len(shadow.queue) >= shadow.capacity:
+            raise ValueError('holdback queue full')
+        order = shadow.arrival
+        shadow.arrival += 1
+        heapq.heappush(shadow.queue,
+                       (event_time, order, producer, value))
+        reply = {'queued': len(shadow.queue)}
+        record = {'kind': 'offer', 'producer': producer,
+                  'time': event_time, 'value': value, 'order': order}
+        if serial is not None:
+            record['serial'] = serial
+            shadow.serials[producer] = (serial, event_time, value, reply)
+        return record, reply
+
+    def _stage_change(self, op, producer, message, shadow):
+        generation = message.get('generation')
+        if type(generation) is not int or generation != shadow.generation:
+            raise ValueError('stale membership generation')
+        if op == 'suspend':
+            if producer in shadow.suspended:
+                raise ValueError('producer already suspended')
+            shadow.suspended.add(producer)
+            record = {'kind': 'suspend', 'producer': producer}
+        else:
+            event_time = self.time(message)
+            if producer not in shadow.suspended or \
+                    event_time < max(shadow.frontier,
+                                     shadow.watermarks[producer]):
+                raise ValueError(
+                    'resume requires a suspended producer at or beyond '
+                    'frontier')
+            shadow.suspended.remove(producer)
+            shadow.watermarks[producer] = event_time
+            record = {'kind': 'resume', 'producer': producer,
+                      'time': event_time}
+        shadow.generation += 1
+        record['generation'] = shadow.generation
+        return record, {'generation': shadow.generation}
+
+    def _active_limit_shadow(self, shadow):
+        active = [time for producer, time in shadow.watermarks.items()
+                  if producer not in shadow.suspended]
+        if not active:
+            return None
+        return max(shadow.frontier, min(active))
+
+    def _stage_drain(self, message, shadow):
+        limit = self._active_limit_shadow(shadow)
+        published = []
+        blocked_time = None
+        index = 0
+        while index < len(shadow.queue):
+            group_time = shadow.queue[index][0]
+            group = []
+            while index < len(shadow.queue) \
+                    and shadow.queue[index][0] == group_time:
+                group.append(shadow.queue[index])
+                index += 1
+            if limit is None or group_time > limit:
+                blocked_time = group_time
+                break
+            if len(shadow.replay) + len(group) > shadow.replay_capacity:
+                if not self._evict_shadow_for(len(group), shadow):
+                    blocked_time = group_time
+                    break
+            for event_time, order, producer, value in group:
+                seq = shadow.next_seq
+                shadow.next_seq += 1
+                event = {'seq': seq, 'time': event_time,
+                         'producer': producer, 'value': value}
+                shadow.replay[seq] = event
+                published.append((seq, event_time, order, producer, value))
+        if published:
+            order_keys = [item[2] for item in published]
+            shadow.queue = [entry for entry in shadow.queue
+                            if entry[1] not in order_keys]
+            heapq.heapify(shadow.queue)
+        if blocked_time is not None:
+            shadow.frontier = max(shadow.frontier, blocked_time - 1)
+        elif limit is not None:
+            shadow.frontier = limit
+        if not published and limit is None:
+            # Every producer suspended: the frontier cannot move and there
+            # is nothing to persist.
+            return None, {'frontier': shadow.frontier, 'events': []}
+        journal_events = []
+        reply_events = []
+        for seq, event_time, order, producer, value in published:
+            event = {'seq': seq, 'time': event_time,
+                     'producer': producer, 'value': value}
+            reply_events.append(dict(event))
+            recorded = dict(event)
+            recorded['order'] = order
+            journal_events.append(recorded)
+        # A drain that moves only the frontier still journals the move so a
+        # reopen restores it; only the all-suspended no-op stays unjournaled.
+        return ({'kind': 'drain', 'frontier': shadow.frontier,
+                 'events': journal_events},
+                {'frontier': shadow.frontier, 'events': reply_events})
+
+    def _evict_shadow_for(self, needed, shadow):
+        """Evict the earliest acked shadow replay events for ``needed`` slots."""
+        slots = shadow.replay_capacity - len(shadow.replay)
+        while slots < needed:
+            candidate = None
+            for seq in shadow.replay:
+                if seq <= shadow.acked_through and \
+                        (candidate is None or seq < candidate):
+                    candidate = seq
+            if candidate is None:
+                return False
+            del shadow.replay[candidate]
+            slots += 1
+        return True
+
+    def _stage_ack(self, message, shadow):
+        through = message.get('through')
+        # Range was already validated against the committed tip by the
+        # caller; only a genuine advance changes the shadow.
+        if through > shadow.acked_through:
+            shadow.acked_through = through
+            return {'kind': 'ack', 'through': through}, {'acked': through}
+        return None, {'acked': shadow.acked_through}
+
+    def _stage_open_report(self, shadow):
+        if shadow.reports and not all(report['closed']
+                                      for report in shadow.reports.values()):
+            raise ValueError('a report is already open')
+        report_id = shadow.next_report_id
+        shadow.next_report_id += 1
+        if shadow.replay:
+            first = min(shadow.replay)
+            last = max(shadow.replay)
+        else:
+            first, last = 0, -1
+        shadow.reports[report_id] = {
+            'first': first, 'last': last, 'closed': False,
+            'events': {seq: dict(event)
+                       for seq, event in shadow.replay.items()}}
+        return ({'kind': 'open_report', 'id': report_id,
+                 'first': first, 'last': last},
+                {'report_id': report_id, 'first': first, 'last': last})
+
+    def _stage_close_report(self, message, shadow):
+        report_id = message.get('report_id')
+        if type(report_id) is not int or isinstance(report_id, bool):
+            raise ValueError('invalid report id')
+        report = shadow.reports.get(report_id)
+        if report is None:
+            raise ValueError('unknown report id')
+        if report['closed']:
+            raise ValueError('report already closed')
+        report['closed'] = True
+        return ({'kind': 'close_report', 'id': report_id},
+                {'closed': report_id})
 
     def change(self, op, producer, message):
         generation = message.get('generation')
@@ -1254,10 +1785,30 @@ class Holdback:
             self._replica_error = str(error) or 'replication failed'
 
     # ------------------------------------------------------------- durability
-    def _snapshot(self):
-        next_arrival = 0
-        for time, order, producer, value in self.queue:
-            next_arrival = max(next_arrival, order + 1)
+    def _snapshot(self, shadow=None):
+        if shadow is None:
+            queue = self.queue
+            watermarks = self.watermarks
+            suspended = self.suspended
+            frontier = self.frontier
+            generation = self.generation
+            replay = self.replay
+            next_seq = self.next_seq
+            acked_through = self.acked_through
+            reports = self.reports
+            next_report_id = self.next_report_id
+        else:
+            queue = shadow.queue
+            watermarks = shadow.watermarks
+            suspended = shadow.suspended
+            frontier = shadow.frontier
+            generation = shadow.generation
+            replay = shadow.replay
+            next_seq = shadow.next_seq
+            acked_through = shadow.acked_through
+            reports = shadow.reports
+            next_report_id = shadow.next_report_id
+        arrival = next_arrival(queue)
         return {
             'kind': 'snapshot',
             'producers': list(self.producers),
@@ -1265,11 +1816,11 @@ class Holdback:
             'replay_capacity': self.replay_capacity,
             'retention_erase': self.retention_erase,
             'redactions': dict(self.redactions),
-            'watermarks': self.watermarks,
-            'suspended': sorted(self.suspended),
-            'frontier': self.frontier,
-            'generation': self.generation,
-            'next_arrival': next_arrival,
+            'watermarks': dict(watermarks),
+            'suspended': sorted(suspended),
+            'frontier': frontier,
+            'generation': generation,
+            'next_arrival': arrival,
             'queue': [{'time': time, 'order': order,
                        'producer': producer,
                        **({'redacted': True} if value is REDACTED
@@ -1277,10 +1828,10 @@ class Holdback:
                           if isinstance(value, _AttachmentRef)
                           else {'value': value})}
                       for time, order, producer, value in
-                      sorted(self.queue, key=lambda item: item[1])],
-            'replay': [dict(self.replay[seq]) for seq in sorted(self.replay)],
-            'next_seq': self.next_seq,
-            'acked_through': self.acked_through,
+                      sorted(queue, key=lambda item: item[1])],
+            'replay': [dict(replay[seq]) for seq in sorted(replay)],
+            'next_seq': next_seq,
+            'acked_through': acked_through,
             'attachments_mode': self.attachments_mode,
             'attachment_last': dict(self.attachment_last),
             'attachments': [
@@ -1307,8 +1858,8 @@ class Holdback:
                          'closed': report['closed'],
                          'events': [dict(report['events'][seq])
                                     for seq in sorted(report['events'])]}
-                        for report_id, report in sorted(self.reports.items())],
-            'next_report_id': self.next_report_id,
+                        for report_id, report in sorted(reports.items())],
+            'next_report_id': next_report_id,
         }
 
     def _restore(self):
@@ -1575,24 +2126,98 @@ class _Storage:
         # Committed length of the journal; replication prefixes refer to it.
         self.offset = self.log.tell()
 
+    def _fsync(self, descriptor):
+        """Durability seam: flush one open file to stable storage.
+
+        Tests simulate a slow or full disk by replacing this method; every
+        durable commit in the module goes through it so the injection point
+        is single and well defined.
+        """
+        os.fsync(descriptor)
+
+    def _call_compact(self, snapshot_func=None):
+        """Invoke compaction, tolerating a zero-argument test double that
+        has replaced ``compact`` on the instance."""
+        try:
+            parameters = inspect.signature(self.compact).parameters
+        except (TypeError, ValueError):
+            parameters = ()
+        if parameters:
+            self.compact(snapshot_func)
+        else:
+            self.compact()
+
     def append(self, record):
         line = json.dumps(record, separators=(',', ':')).encode('utf-8') \
             + b'\n'
-        self.log.write(line)
-        self.log.flush()
-        os.fsync(self.log.fileno())
-        self.offset += len(line)
-        # Compact once the journal crosses a quarter of the budget.  The
-        # compacted snapshot never exceeds half of it, so even while the old
-        # journal and its replacement temporarily coexist, the sum of all
-        # regular files in the directory stays below the budget after every
-        # acknowledged write.  The trigger looks at the journal's own
-        # length only: attachment data files in the directory have their
-        # own 8 MiB allowance and must not force a compaction.
-        if self.offset > self.budget // 4:
-            self.compact()
-            return True
-        return False
+        start = self.offset
+        compact_first = start + len(line) > self.budget // 4
+        try:
+            if compact_first:
+                # Compact before the append so the new record is durable
+                # exactly once: if the snapshot rewrite cannot be persisted
+                # the original journal stays the committed prefix and the
+                # caller's write fails atomically with no side effect.
+                self._call_compact()
+                start = self.offset
+            self.log.write(line)
+            self.log.flush()
+            self._fsync(self.log.fileno())
+        except OSError:
+            self._rollback_to(start)
+            raise
+        self.offset = start + len(line)
+        return compact_first
+
+    def commit_group(self, records, snapshot_func):
+        """Durably commit a whole batch with a single fsync.
+
+        All records are written and synced together so the batch is the
+        atomic unit: on any storage error the journal is truncated back to
+        its last committed prefix and the in-memory batch is discarded by
+        the caller, leaving no business side effect.  Returns whether a
+        snapshot compaction was performed first.
+        """
+        payload = b''.join(
+            json.dumps(record, separators=(',', ':')).encode('utf-8')
+            + b'\n' for record in records)
+        start = self.offset
+        compacted = False
+        try:
+            if start + len(payload) > self.budget // 4:
+                # Rewrite the whole pending batch as one snapshot first so
+                # the directory never exceeds its budget after an
+                # acknowledged batch and the compacted journal itself is
+                # fully durable before the batch is considered committed.
+                self._call_compact(snapshot_func)
+                start = self.offset
+                compacted = True
+            self.log.write(payload)
+            self.log.flush()
+            self._fsync(self.log.fileno())
+        except OSError:
+            self._rollback_to(start)
+            raise
+        self.offset = start + len(payload)
+        return compacted
+
+    def _rollback_to(self, offset):
+        """Truncate an uncommitted write tail back to ``offset``.
+
+        Best effort only: the fsync of the truncated file may itself fail
+        while the disk is unavailable, but the in-memory ``offset`` is kept
+        at the committed prefix and a later reopen drops any torn tail via
+        ``load``, so a failed write never becomes observable.
+        """
+        try:
+            self.log.seek(0, os.SEEK_END)
+            if self.log.tell() > offset:
+                self.log.truncate(offset)
+                self.log.seek(0, os.SEEK_END)
+                self._fsync(self.log.fileno())
+        except OSError:
+            pass
+        self.offset = offset
 
     def close(self):
         self.log.close()
@@ -1602,36 +2227,54 @@ class _Storage:
         self.log.close()
         with open(self.path, 'wb') as cleared:
             cleared.flush()
-            os.fsync(cleared.fileno())
+            self._fsync(cleared.fileno())
         self.log = open(self.path, 'a+b')
         self.log.seek(0, os.SEEK_END)
         self.offset = 0
-        directory_fd = os.open(self.state_dir, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        self._fsync_dir()
 
-    def compact(self):
-        data = json.dumps(self.snapshot_func(),
+    def compact(self, snapshot_func=None):
+        if snapshot_func is None:
+            snapshot_func = self.snapshot_func
+        data = json.dumps(snapshot_func(),
                           separators=(',', ':')).encode('utf-8') + b'\n'
         if len(data) > self.budget // 2:
             raise RuntimeError('state directory budget exhausted')
-        with open(self.tmp_path, 'wb') as tmp:
-            tmp.write(data)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(self.tmp_path, self.path)
-        self.log.close()
-        self.log = open(self.path, 'a+b')
-        self.log.seek(0, os.SEEK_END)
-        self.offset = self.log.tell()
-        self._fsync_dir()
+        try:
+            with open(self.tmp_path, 'wb') as tmp:
+                tmp.write(data)
+                tmp.flush()
+                self._fsync(tmp.fileno())
+            os.replace(self.tmp_path, self.path)
+            self.log.close()
+            self.log = open(self.path, 'a+b')
+            self.log.seek(0, os.SEEK_END)
+            self.offset = self.log.tell()
+            self._fsync_dir()
+        except OSError:
+            # The previous journal is untouched by a failed rename; make
+            # sure the canonical log handle still points at it and drop any
+            # partial temp file so the directory is left clean.
+            try:
+                if self.log.closed:
+                    self.log = open(self.path, 'a+b')
+                    self.log.seek(0, os.SEEK_END)
+                    self.offset = self.log.tell()
+            except OSError:
+                pass
+            self._remove_tmp()
+            raise
+
+    def _remove_tmp(self):
+        try:
+            os.unlink(self.tmp_path)
+        except OSError:
+            pass
 
     def _fsync_dir(self):
         directory_fd = os.open(self.state_dir, os.O_RDONLY)
         try:
-            os.fsync(directory_fd)
+            self._fsync(directory_fd)
         finally:
             os.close(directory_fd)
 
@@ -1660,7 +2303,7 @@ class _Storage:
         with open(self.tmp_path, 'wb') as tmp:
             tmp.write(data)
             tmp.flush()
-            os.fsync(tmp.fileno())
+            self._fsync(tmp.fileno())
         os.replace(self.tmp_path, self.path)
         self.log.close()
         self.log = open(self.path, 'a+b')
@@ -1695,7 +2338,7 @@ class _Storage:
             # Truncate the torn tail so later appends extend a clean prefix.
             self.log.truncate(committed)
             self.log.seek(0, os.SEEK_END)
-            os.fsync(self.log.fileno())
+            self._fsync(self.log.fileno())
         self.offset = committed
         return records
 
@@ -1741,6 +2384,11 @@ class Connection(socketserver.StreamRequestHandler):
                 return
             try:
                 result = self.server.buffer.apply(message)
+            except StorageUnavailable:
+                # A temporary storage failure is a normal request-level
+                # error: the exact error document is sent on the same open
+                # connection and the failed write left no side effect.
+                result = {'error': 'storage unavailable'}
             except (ValueError, RecursionError) as error:
                 result = {'error': str(error)}
             self.reply(result)
