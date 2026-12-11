@@ -62,10 +62,25 @@ released, together with the quota, when the last reference (pending slot,
 replay position or open report) disappears.  Attachment mode is
 single-instance only and cannot be combined with retention erasure, standby
 operation or live handoff.
+
+Chunks first confirmed by the credential-aware code carry a durable
+SHA-256 original-content credential in the journal and in compacted
+snapshots; credential-less chunks confirmed before the upgrade keep the
+old disk-trusting read/ack behaviour and can never be retroactively
+credentialed or repaired.  A credentialed block with a same-length
+mutation, short read or missing file is corrupt: reads touching it (from
+the online window or a report) and an ``ack`` advancing across its
+publish position answer ``attachment corrupt`` without delivering data or
+moving progress.  The TCP ``repair_chunk`` op restores one eligible
+(protected, confirmed and still referenced) block from the operator's
+original bytes after credential verification, answering
+``{"repaired": index}``; mismatched bytes are ``attachment chunk
+conflict`` and ineligible targets are ``attachment repair unavailable``.
 """
 
 import argparse
 import base64
+import hashlib
 import heapq
 import inspect
 import itertools
@@ -110,6 +125,12 @@ _PLAIN_READ_OPS = frozenset(('replay', 'read_report'))
 _ATTACHMENT_CHUNK = 256 * 1024
 _ATTACHMENT_QUOTA = 8 * 1024 * 1024
 _ATTACHMENT_FILE_PREFIX = 'holdback.att-'
+# Exact request-level error document raised when a credentialed
+# (post-upgrade) attachment block fails its on-disk verification:
+# same-length content mutation, a short read or a missing data file.
+_ATTACHMENT_CORRUPT = 'attachment corrupt'
+_ATTACHMENT_REPAIR_UNAVAILABLE = 'attachment repair unavailable'
+_ATTACHMENT_CHUNK_CONFLICT = 'attachment chunk conflict'
 
 # Internal queue/replay payload marker for an event body that has been
 # erased by ``redact``.  It is never written to a journal as a user value:
@@ -425,7 +446,7 @@ class Holdback:
             if self.persistent and op in (
                     'begin_attachment', 'put_attachment',
                     'commit_attachment', 'cancel_attachment',
-                    'read_attachment'):
+                    'read_attachment', 'repair_chunk'):
                 if not self.attachments_mode:
                     # Directories that never enabled the mode keep the
                     # original operation surface.
@@ -998,6 +1019,8 @@ class Holdback:
         # or its watermark has moved past the reservation's event time.
         if op == 'put_attachment':
             return self.put_attachment(producer, message)
+        if op == 'repair_chunk':
+            return self.repair_chunk(producer, message)
         if op == 'commit_attachment':
             return self.commit_attachment(producer, message)
         if op == 'cancel_attachment':
@@ -1043,7 +1066,12 @@ class Holdback:
         order = next(self.arrival)
         attachment = {'producer': producer, 'id': attachment_id,
                       'time': time, 'bytes': size, 'order': order,
-                      'committed': False, 'seq': None, 'chunks': {}}
+                      'committed': False, 'seq': None, 'chunks': {},
+                      # index -> SHA-256 hex of the chunk's first
+                      # confirmed original bytes.  Present only for
+                      # chunks first confirmed by the credential-aware
+                      # code; pre-upgrade chunks stay absent (legacy).
+                      'creds': {}}
         self.attachments[(producer, attachment_id)] = attachment
         self.attachment_last[producer] = attachment_id
         self._attachment_bytes += size
@@ -1075,18 +1103,30 @@ class Holdback:
                                                     index):
             raise ValueError('invalid attachment chunk')
         if index in attachment['chunks']:
-            # A confirmed chunk is immutable -- before and after commit:
-            # a faithful retry returns the receipt, different bytes are a
-            # conflict and never change the stored data.
+            # A confirmed chunk is immutable -- before and after commit.
+            # For credentialed (post-upgrade) chunks the durable original
+            # credential is the identity: a faithful retry (even while the
+            # disk block is corrupt) returns the receipt, different bytes
+            # conflict, and put never repairs the data file.  Credential-
+            # less legacy chunks keep the original disk/cache comparison.
+            cred = attachment['creds'].get(index)
+            if cred is not None:
+                if hashlib.sha256(decoded).hexdigest() == cred:
+                    return {'stored': index}
+                raise ValueError(_ATTACHMENT_CHUNK_CONFLICT)
             if self._chunk_data(attachment, index) == decoded:
                 return {'stored': index}
-            raise ValueError('attachment chunk conflict')
-        # The chunk bytes are fsynced before the confirmation is journaled,
-        # so a hard exit keeps either the whole request or none of it.
+            raise ValueError(_ATTACHMENT_CHUNK_CONFLICT)
+        # The chunk bytes are fsynced before the confirmation (and its
+        # original-content credential) is journaled, so a hard exit keeps
+        # either the whole request or none of it.
+        credential = hashlib.sha256(decoded).hexdigest()
         self._write_chunk(attachment, index, decoded)
         attachment['chunks'][index] = decoded
+        attachment['creds'][index] = credential
         self.storage.append({'kind': 'attach_put', 'producer': producer,
-                             'id': attachment_id, 'index': index})
+                             'id': attachment_id, 'index': index,
+                             'cred': credential})
         self._after_commit()
         return {'stored': index}
 
@@ -1160,12 +1200,123 @@ class Holdback:
         remaining = length
         while remaining:
             index, within = divmod(position, _ATTACHMENT_CHUNK)
-            piece = self._chunk_data(attachment, index)
+            piece = self._attachment_chunk_for_read(attachment, index)
             piece = piece[within:within + remaining]
             data += piece
             position += len(piece)
             remaining -= len(piece)
         return {'data': base64.b64encode(bytes(data)).decode('ascii')}
+
+    def repair_chunk(self, producer, message):
+        """Point-in-place restoration of one confirmed attachment block.
+
+        The request carries the original block bytes with the same
+        index/length/Base64 rules as ``put_attachment``.  Only a
+        credentialed, already-confirmed chunk whose attachment still has
+        a live reference (pending slot, online replay position or open
+        report) is eligible.  The supplied bytes must match the
+        credential minted at the chunk's first confirmation; the block
+        is then overwritten in place and fsynced before the receipt is
+        returned.  Repair never changes attachment identity, sequence
+        positions, reports or quota, and credential-less legacy chunks
+        can neither be repaired nor gain a credential this way.
+        """
+        attachment_id = self._attachment_id(message)
+        index = message.get('index')
+        if type(index) is not int or isinstance(index, bool):
+            raise ValueError('attachment chunk out of range')
+        attachment = self.attachments.get((producer, attachment_id))
+        if attachment is None:
+            # A released/unknown reservation (its last reference is gone)
+            # is a repair eligibility failure, not the upload surface's
+            # "unknown attachment".
+            raise ValueError(_ATTACHMENT_REPAIR_UNAVAILABLE)
+        if not 0 <= index < _attachment_chunks(attachment['bytes']):
+            raise ValueError('attachment chunk out of range')
+        data = message.get('data')
+        if not isinstance(data, str):
+            raise ValueError('invalid attachment chunk')
+        try:
+            decoded = base64.b64decode(data, validate=True)
+        except ValueError:
+            raise ValueError('invalid attachment chunk')
+        if len(decoded) != _attachment_chunk_length(attachment['bytes'],
+                                                    index):
+            raise ValueError('invalid attachment chunk')
+        credential = attachment['creds'].get(index)
+        if credential is None or index not in attachment['chunks'] \
+                or not self._attachment_referenced(attachment):
+            raise ValueError(_ATTACHMENT_REPAIR_UNAVAILABLE)
+        if hashlib.sha256(decoded).hexdigest() != credential:
+            # The operator's block is not the one originally confirmed;
+            # never overwrite anything with unverified bytes.
+            raise ValueError(_ATTACHMENT_CHUNK_CONFLICT)
+        # Single full-chunk pwrite over the damaged region plus fsync is
+        # the repair commit point.  A kill before the reply leaves the
+        # file either fully restored (the write landed) or still
+        # verifiably corrupt, in which case the same original retry is
+        # accepted again.
+        self._write_chunk(attachment, index, decoded)
+        self._verified_chunk_data(attachment, index)
+        attachment['chunks'][index] = decoded
+        return {'repaired': index}
+
+    def _attachment_chunk_for_read(self, attachment, index):
+        """Bytes for one read-touched chunk.
+
+        Credentialed chunks are always re-read from disk and checked
+        against their durable original credential, so an external same
+        length mutation is caught even after an earlier successful read
+        populated the in-memory cache.  Credential-less pre-upgrade
+        chunks keep the legacy lazy disk/cache read exactly.
+        """
+        if attachment['creds'].get(index) is None:
+            return self._chunk_data(attachment, index)
+        return self._verified_chunk_data(attachment, index)
+
+    def _verified_chunk_data(self, attachment, index):
+        """Read one protected chunk from disk and prove it is original.
+
+        Raises ``ValueError('attachment corrupt')`` for a missing data
+        file, a short read or any content whose SHA-256 differs from the
+        credential recorded at first confirmation.
+        """
+        credential = attachment['creds'][index]
+        length = _attachment_chunk_length(attachment['bytes'], index)
+        path = self._attachment_path(attachment['order'])
+        try:
+            descriptor = os.open(path, os.O_RDONLY)
+            try:
+                data = os.pread(descriptor, length,
+                                index * _ATTACHMENT_CHUNK)
+            finally:
+                os.close(descriptor)
+        except OSError as error:
+            raise ValueError(_ATTACHMENT_CORRUPT) from error
+        if len(data) != length \
+                or hashlib.sha256(data).hexdigest() != credential:
+            raise ValueError(_ATTACHMENT_CORRUPT)
+        return data
+
+    def _assert_crossed_attachments_intact(self, old_through, through):
+        """Audit gate for an advancing ``ack``.
+
+        Every attachment event at a sequence position newly crossed by
+        the advance is checked block by block against its credentials;
+        any corrupt protected chunk rejects the whole advance so the
+        progress marker does not move by even one position.  Chunks the
+        auditor never read are verified here as well.
+        """
+        for seq in range(old_through + 1, through + 1):
+            event = self.replay.get(seq)
+            if event is None or 'attachment' not in event:
+                continue
+            attachment = self.attachments.get(
+                (event['producer'], event['attachment']))
+            if attachment is None:
+                continue
+            for index in sorted(attachment['creds']):
+                self._verified_chunk_data(attachment, index)
 
     def _group_waits_on_attachment(self, group):
         """Whether a same-time group contains an uncommitted attachment."""
@@ -1492,6 +1643,13 @@ class Holdback:
             raise ValueError('through must be between 0 and the last '
                              'published sequence')
         if through > self.acked_through:
+            # Before moving the durable progress marker, verify every
+            # attachment referenced by a newly crossed online position.
+            # A corrupt protected block rejects the entire advance with
+            # no state or journal change; already-committed earlier
+            # progress is untouched.
+            self._assert_crossed_attachments_intact(
+                self.acked_through, through)
             self.acked_through = through
             self.storage.append({'kind': 'ack', 'through': through})
             self._after_commit()
@@ -1842,7 +2000,14 @@ class Holdback:
                  'order': attachment['order'],
                  'committed': attachment['committed'],
                  'seq': attachment['seq'],
-                 'chunks': sorted(attachment['chunks'])}
+                 # Each confirmed index carries its durable original
+                 # credential (SHA-256 hex) when the chunk was first
+                 # confirmed by the credential-aware code.  A plain int
+                 # entry (or a None cred) denotes a pre-upgrade legacy
+                 # chunk that must keep the old disk-trusting behaviour.
+                 'chunks': [{'index': index,
+                             'cred': attachment['creds'].get(index)}
+                            for index in sorted(attachment['chunks'])]}
                 for attachment in sorted(
                     self.attachments.values(),
                     key=lambda item: (item['producer'], item['id']))],
@@ -1933,6 +2098,24 @@ class Holdback:
                 in record.get('attachment_last', {}).items()}
             self.attachments = {}
             for saved in record.get('attachments', []):
+                chunks = {}
+                creds = {}
+                for saved_chunk in saved.get('chunks', []):
+                    if isinstance(saved_chunk, dict):
+                        # New format: a confirmed index plus its original
+                        # credential (cred may be None for a legacy chunk
+                        # carried through a later compaction).
+                        chunk_index = saved_chunk['index']
+                        credential = saved_chunk.get('cred')
+                    else:
+                        # Pre-upgrade snapshot: bare confirmed index with
+                        # no original-content credential.
+                        chunk_index = saved_chunk
+                        credential = None
+                    # Chunk bytes are read back from the data file lazily.
+                    chunks[chunk_index] = None
+                    if credential:
+                        creds[chunk_index] = credential
                 attachment = {
                     'producer': saved['producer'],
                     'id': saved['id'],
@@ -1941,8 +2124,8 @@ class Holdback:
                     'order': saved['order'],
                     'committed': saved['committed'],
                     'seq': saved['seq'],
-                    # Chunk bytes are read back from the data file lazily.
-                    'chunks': {index: None for index in saved['chunks']},
+                    'chunks': chunks,
+                    'creds': creds,
                 }
                 self.attachments[(attachment['producer'],
                                   attachment['id'])] = attachment
@@ -2062,7 +2245,8 @@ class Holdback:
                           'time': record['time'],
                           'bytes': record['bytes'],
                           'order': record['order'],
-                          'committed': False, 'seq': None, 'chunks': {}}
+                          'committed': False, 'seq': None,
+                          'chunks': {}, 'creds': {}}
             self.attachments[(attachment['producer'],
                               attachment['id'])] = attachment
             heapq.heappush(
@@ -2079,9 +2263,16 @@ class Holdback:
         elif kind == 'attach_put':
             attachment = self.attachments[(record['producer'],
                                            record['id'])]
+            index = record['index']
             # The chunk bytes are already durable in the data file; they
             # are read back lazily on first use.
-            attachment['chunks'][record['index']] = None
+            attachment['chunks'][index] = None
+            # A credential recorded at first confirmation survives both
+            # reopen and snapshot compaction; records without one are
+            # pre-upgrade legacy chunks.
+            credential = record.get('cred')
+            if credential:
+                attachment['creds'][index] = credential
         elif kind == 'attach_commit':
             self.attachments[(record['producer'],
                               record['id'])]['committed'] = True
@@ -2376,7 +2567,8 @@ class Connection(socketserver.StreamRequestHandler):
                 continue
             if len(line) > 2048 and not (
                     isinstance(message, dict)
-                    and message.get('op') == 'put_attachment'):
+                    and message.get('op') in ('put_attachment',
+                                              'repair_chunk')):
                 # Attachment chunks (256 KiB Base64) are the only frames
                 # allowed beyond the classic request size cap; they still
                 # stay well under the absolute frame limit.
